@@ -1,5 +1,21 @@
 # Changelog
 
+## fork 分支：混合召回 + 平滑衰减（[dNEryno/dsh-meow-memory](https://github.com/dNEryno/dsh-meow-memory)，未发版、未提 PR）
+
+### 新增：三路召回 RRF 融合 + 按重要性分级的连续半衰期衰减
+
+- **开关**：新配置 `hybridRecall`（默认 **false**）+ `rrfK`（默认 60），设置页「注入」组可改，改了立即生效（活配置 getter，不必重挂插件）。关闭时检索路径逐位等同旧实现，随时回退。
+- **三路**（`src/bm25.ts` 新增 `hybridSearch`）：
+  - 路 A 字面 BM25（原算法原样搬进各路打分，k1=1.5 / b=0.75）；
+  - 路 B PRF 近邻扩展：取路 A 头部 3 条的 `keywords`（权重 0.6）与 `title`（0.35）反查，解决「换个说法搜不到」；
+  - 路 C 使用热度：`log1p(hit_count) × decayWeight(age, 90)`，让常用记忆上浮（此前 `hit_count` 只累加、从不参与排序）。
+- **融合**：RRF，`score = Σ 1/(rrfK + 名次)`，再乘平滑衰减与热度加成 `1 + min(0.5, 0.02·log1p(hit_count))`。各路分数量纲不同，加权相乘要调参、RRF 只看名次零调参。
+- **衰减**：新增 `decayWeight(ageMs, halfLifeDays) = 2^(-age/halfLife)` 与 `salienceHalfLife(importance)`（≥4→730 天 / ≥3→365 / ≥2→90 / 其余 30）。九档跳变（180 天后一刀 0.08）被替换为连续半衰期，importance 豁免语义保留。命中链路 `keywordHitScore` 在开关打开时同口径。
+- **explain**：`memory_search` 命中项在开关打开时额外返回 `routeBm25 / routePrf / routeHeat / rrf / decay`（输出 schema 已同步补字段）；三语言 tools.md 补 `memory_search.out.hits.explain.route` 说明。
+- **不做真向量检索**：需外部 embedding 或数百 MB 本地模型，与本插件「纯本地 SQLite、零外部依赖」定位冲突；接口留在 `SearchOptions`，将来接得上。
+- **校验**：`node test.mjs` 746 passed / 0 failed（722 原有 + 24 新断言，原断言一条未改）；`node tests/build-host-peers.mjs` PASS；`node scripts/check-lang.mjs` en / pt-br 与 zh 全键对齐。
+- **实测（真实库 742 条 active）**：5 个查询 4 个榜首变化、共新捞进旧 top8 之外 16 条；单次检索 51.3ms → 57.6ms（1.12×）。
+
 ## v0.33.3 (2026-11-24)
 
 ### 修复：memory_remember/update 的 keywords 参数导致整轮 MALFORMED_RESPONSE（#124）

@@ -506,7 +506,10 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
   }
 }
 
-function searchTool(dir: string): ToolDefinition {
+function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
+  // 混合召回是活配置：每次检索现读（设置页改了立即生效，不必重挂插件）。
+  const hybrid = (): boolean => reco.hybridRecall?.() === true
+  const rrfKOf = (): number | undefined => reco.rrfK?.()
   return {
     name: 'memory_search',
     description: T('memory_search.description'),
@@ -556,6 +559,11 @@ function searchTool(dir: string): ToolDefinition {
                     importance: { type: 'number' },
                     recencyWeight: { type: 'number' },
                     status: { type: 'string' },
+                    routeBm25: { type: 'number', description: T('memory_search.out.hits.explain.route') },
+                    routePrf: { type: 'number' },
+                    routeHeat: { type: 'number' },
+                    rrf: { type: 'number' },
+                    decay: { type: 'number' },
                   },
                 },
               },
@@ -579,7 +587,9 @@ function searchTool(dir: string): ToolDefinition {
           // 等于对模型不可见（#79 的报告即因此误判功能缺失）。
           const ex = h.explain
           if (ex !== undefined) {
-            lines.push(`  bm25=${String(ex.bm25 ?? 0)} importance=${String(ex.importance ?? 0)} recencyWeight=${String(ex.recencyWeight ?? 1)} status=${String(ex.status ?? 'active')} score=${String(h.score ?? 0)}`)
+            // 混合召回打开时（rrf 有值）额外透出三路名次与衰减权重，便于排查"为什么排这"。
+            const route = ex.rrf === undefined ? '' : ` route(bm25/prf/heat)=${String(ex.routeBm25 ?? 0)}/${String(ex.routePrf ?? 0)}/${String(ex.routeHeat ?? 0)} rrf=${String(Math.round((ex.rrf ?? 0) * 1000) / 1000)} decay=${String(Math.round((ex.decay ?? 1) * 1000) / 1000)}`
+            lines.push(`  bm25=${String(ex.bm25 ?? 0)} importance=${String(ex.importance ?? 0)} recencyWeight=${String(ex.recencyWeight ?? 1)} status=${String(ex.status ?? 'active')} score=${String(h.score ?? 0)}${route}`)
           }
         }
         return lines.map((t) => ({ type: 'text' as const, text: t }))
@@ -639,11 +649,12 @@ function searchTool(dir: string): ToolDefinition {
         created_at: r.created_at,
         updated_at: r.updated_at,
         last_accessed_at: r.last_accessed_at, // #91：衰减按最后使用时间
+        hit_count: r.hit_count ?? 0, // 混合召回热度路的输入
       }))
       // 全量排名（分高到低）后分段选取（用户拍板 2026-08-19）：
       //   前 5 条无脑取（不排除任何记忆，含已见/本 session 建立的）；
       //   第 6 名起逐个往下，绕开已见（injected+searched）的记忆补足，保证新信息。
-      const ranked = search(query, docs, { k: docs.length, explain })
+      const ranked = search(query, docs, { k: docs.length, explain, hybrid: hybrid(), rrfK: rrfKOf() })
       const blindCount = Math.min(5, k)
       const blind = ranked.slice(0, blindCount)
       const fresh: RankedHit[] = []
@@ -686,6 +697,16 @@ function searchTool(dir: string): ToolDefinition {
                     importance: row?.importance ?? 0,
                     recencyWeight: h.explain?.recencyWeight ?? 1,
                     status: row?.status ?? 'active',
+                    // 混合召回三路分解（开关关闭时 hybridSearch 不产出，这里也不输出）。
+                    ...(h.explain?.rrf === undefined
+                      ? {}
+                      : {
+                          routeBm25: h.explain.routeBm25 ?? 0,
+                          routePrf: h.explain.routePrf ?? 0,
+                          routeHeat: h.explain.routeHeat ?? 0,
+                          rrf: h.explain.rrf,
+                          decay: h.explain.decay ?? 1,
+                        }),
                   },
                 }
               : {}),
@@ -1128,14 +1149,21 @@ function homeTool(): ToolDefinition {
   }
 }
 
+export interface RecallOptions {
+  /** 混合召回开关（活配置 getter）：开则三路 RRF 融合 + 平滑衰减。 */
+  hybridRecall?: () => boolean
+  /** RRF 常数（活配置 getter）。 */
+  rrfK?: () => number
+}
+
 export function registerMemoryTools(
   register: (t: ToolDefinition) => void,
   dir = '.dsh-meow',
-  opts: { privacy?: boolean } = {},
+  opts: { privacy?: boolean } & RecallOptions = {},
 ): void {
   // 门控判定器经 setMemoryToolGate 注入（apply 期设置；工具工厂签名保持不变）。
   register(rememberTool(dir, opts.privacy === true))
-  register(searchTool(dir))
+  register(searchTool(dir, { hybridRecall: opts.hybridRecall, rrfK: opts.rrfK }))
   register(findSimilarTool(dir))
   register(readTool(dir))
   register(updateTool(dir, opts.privacy === true))

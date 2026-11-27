@@ -32,6 +32,7 @@
 - memory_search.out.hits.project: Projeto ao qual a entrada pertence; ""=sem rótulo; entradas aplicáveis globalmente mostram "global".
 - memory_search.out.hits.updated_at: Timestamp da memória (última atualização, em milissegundos).
 - memory_search.out.hits.explain: Pontuação bruta BM25 de palavras-chave (importance/recencyWeight/status voltam juntos no mesmo objeto).
+- memory_search.out.hits.explain.route: Posição de cada rota na recuperação híbrida (routeBm25 lexical / routePrf expansão por vizinhos / routeHeat calor de uso; 0 = não recuperado por essa rota), mais a pontuação rrf fundida e o peso de decaimento suavizado; omitido quando a opção está desligada.
 
 ### memory_find_similar
 

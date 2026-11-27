@@ -32,6 +32,7 @@
 - memory_search.out.hits.project: Project the entry belongs to; ""=unlabeled; globally applicable entries read "global".
 - memory_search.out.hits.updated_at: Memory timestamp (last update, in milliseconds).
 - memory_search.out.hits.explain: Raw BM25 keyword score (importance/recencyWeight/status are returned alongside in the same object).
+- memory_search.out.hits.explain.route: Hybrid recall rank per route (routeBm25 lexical / routePrf neighbour expansion / routeHeat usage heat; 0 = not recalled by that route) plus the fused rrf score and the smoothed decay weight; omitted while the switch is off.
 
 ### memory_find_similar
 

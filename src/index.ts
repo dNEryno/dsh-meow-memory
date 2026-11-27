@@ -246,6 +246,11 @@ const config = z.object({
   reflectTurns: z.number().min(1).max(50).default(7),
   /** 首次打开库时自动迁移旧 PROJECT.md。 */
   autoMigrate: z.boolean().default(true),
+  /** 混合召回（默认关）：三路（字面 BM25 + PRF 近邻扩展 + 使用热度）RRF 融合 +
+   *  importance 分级半衰期的平滑衰减。关着＝旧行为逐位不变，出问题关掉即回退。 */
+  hybridRecall: z.boolean().default(false),
+  /** 混合召回的 RRF 常数（60 为信息检索惯用值）：score = Σ 1/(rrfK + 名次)。 */
+  rrfK: z.number().min(1).max(1000).default(60),
   /** prompt 语言（prompts/<lang>/ 语言包目录名）：决定注入/反思/dream 文案、工具
    *  描述与 BM25 分词的语言。**首次使用建议显式配置**——记忆条目语言必须与 BM25
    *  关键词语言一致，否则检索匹配率崩（详见 README）。zh=内置默认；en 等社区语言包
@@ -461,6 +466,9 @@ interface ResolvedConfig {
   reflect: boolean
   reflectTurns: number
   autoMigrate: boolean
+  /** 混合召回开关（默认 false）与 RRF 常数：检索期消费（searchTool / 命中注入）。 */
+  hybridRecall: boolean
+  rrfK: number
   /** undefined = 用户未配置（首次设置引导的触发信号）；运行时语言兜底 zh。 */
   promptLang: string | undefined
   dream: DreamConfig
@@ -493,6 +501,8 @@ function resolveConfig(config: unknown): ResolvedConfig {
     reflect: c.reflect ?? true,
     reflectTurns: c.reflectTurns ?? 7,
     autoMigrate: c.autoMigrate ?? true,
+    hybridRecall: c.hybridRecall === true,
+    rrfK: typeof c.rrfK === 'number' && Number.isFinite(c.rrfK) && c.rrfK >= 1 ? Math.round(c.rrfK) : 60,
     promptLang: typeof c.promptLang === 'string' && c.promptLang.trim() ? c.promptLang.trim() : undefined,
     dream: {
       enabled: d.enabled ?? true,
@@ -776,7 +786,7 @@ const SETTINGS_SOURCE_WAIT_MS = 250
 // 注册期消费的字段（projectDir/homeDir/enabled/delegate.modelSpec + setPromptLang 的
 // 启动调用）保持冻结：热改需要 dispose+重入，设置页按「需重载」语义对待（#26 同口径）。
 
-const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
+const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'hybridRecall', 'rrfK', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
 const LIVE_DREAM_KEYS = ['enabled', 'idleMinutes', 'suppressWindows', 'suppressLeadMinutes', 'checkMinutes', 'timeZone', 'rulesReviewDays'] as const
 
 /** 工作区是否在停用名单（归一后精确匹配）。导出供测试直调。 */
@@ -1309,7 +1319,12 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
   registerMemoryTools((t) => {
     const dispose = ctx.tools.register(t)
     if (typeof dispose === 'function') toolDisposers.push(dispose)
-  }, resolved.projectDir, { privacy: resolved.privacy.enabled })
+  }, resolved.projectDir, {
+    privacy: resolved.privacy.enabled,
+    // 活配置 getter：设置页改完立即生效（工具在注册期创建一次，不能把开关固化进去）。
+    hybridRecall: () => resolved.hybridRecall === true,
+    rrfK: () => resolved.rrfK,
+  })
   // 会话列表"已 dream"小月牙信号（用户拍板 2026-08-19）：dream 开始推 dreaming、
   // 完成推 dreamed、有新活动推 active。
   const broadcast = new DreamStateBroadcast(ctx.logger)
@@ -1666,6 +1681,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
         hitTopK: resolved.hitTopK,
         titleMax: resolved.titleMax,
         profileMax: resolved.profileMax,
+        hybridRecall: resolved.hybridRecall,
       }, resolved.projectDir)
       clearReinjectPending(ws, sid, resolved.projectDir)
       if (reinj !== null) {
@@ -1707,6 +1723,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
             hitTopK: resolved.hitTopK,
             titleMax: resolved.titleMax,
             profileMax: resolved.profileMax,
+            hybridRecall: resolved.hybridRecall,
           }, resolved.projectDir)
           if (injected) {
             const rewritten = [...decision.messages]
@@ -1772,6 +1789,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
           hitTopK: resolved.hitTopK,
           hitStopwords: resolved.hitStopwords,
           titleMax: resolved.titleMax,
+          hybridRecall: resolved.hybridRecall,
         }, resolved.projectDir)
         try {
           appendFileSync(join(ws, resolved.projectDir, 'dream-debug.log'), `[${new Date().toISOString()}] hit-chain pid=${process.pid} sid=${shortSessionId(sid)} textLen=${text.length} hit=${hit === null ? 'null' : 'yes'}\n`)
@@ -2428,7 +2446,7 @@ export { MemoryDb, memoryDbPath, getDb, closeAllDbs, backupMemoryDb, LEVELS, new
 export { migrateLegacy } from './migrate.js'
 export { buildHitInjection, buildInjection, buildReinjection, buildProjectSectionText, readSeen, markSearched, markAccessed, readInjected, markInjected, markProjectQueried, readProjectQueried, markWritten, readWritten, markReinjectPending, clearReinjectPending, isReinjectPending, MAX_REINJECT_PROJECTS, MAX_REINJECT_WRITTEN, sessionsFile, getCurrentProject, setCurrentProject, releaseSeen } from './inject.js'
 export { buildReflectMessage, consecutiveToolSteps, scanTurn } from './reflect.js'
-export { tokenize, stemEn, search, findSimilar, topicDrift, recencyWeight } from './bm25.js'
+export { tokenize, stemEn, search, hybridSearch, keywordHitScore, findSimilar, topicDrift, recencyWeight, decayWeight, salience, salienceHalfLife } from './bm25.js'
 export { fillTemplate, keyedValue, resolveSlotText, setPromptLang, getPromptLang, DEFAULT_LANG, SLOTS } from './prompt-loader.js'
 export { DEFAULT_HOME_DIR, activeHomeDir, setActiveHomeDir, dshHomeDir, pluginRootDir, homeDirPresets, resolveHomeDir, switchHomeDir, type HomeDirSwitch } from './home-dir.js'
 export { setMemoryToolGate, registerMemoryTools } from './tools.js'

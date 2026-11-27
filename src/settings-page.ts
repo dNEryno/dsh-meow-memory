@@ -94,6 +94,8 @@ const FIELDS: GroupSpec[] = [
       { key: 'hitTopK', label: 'settings.field.hitTopK.label', type: 'num', hint: 'settings.field.hitTopK.hint' },
       { key: 'titleMax', label: 'settings.field.titleMax.label', type: 'num', hint: 'settings.field.titleMax.hint' },
       { key: 'profileMax', label: 'settings.field.profileMax.label', type: 'num', hint: 'settings.field.profileMax.hint' },
+      { key: 'hybridRecall', label: 'settings.field.hybridRecall.label', type: 'bool', hint: 'settings.field.hybridRecall.hint' },
+      { key: 'rrfK', label: 'settings.field.rrfK.label', type: 'num', hint: 'settings.field.rrfK.hint' },
     ],
   },
   {

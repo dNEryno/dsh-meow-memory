@@ -3402,6 +3402,109 @@ rmSync(wsNoDb, { recursive: true, force: true })
   check('#78 lazy: 服务晚到 → 该请求起自动升级官方闸', l1.statusCode === null && l2.statusCode === 403)
 }
 
+// ── 混合召回 + 平滑衰减（hybridRecall）：decayWeight / hybridSearch / 三路 RRF ──
+// 目标：换个说法也能搜到（PRF 近邻路）、常用条目上浮（热度路）、衰减从 9 档跳变改连续曲线。
+// 开关 default=false，关掉时 search() 必须与旧公式逐位一致（既有 722 项即回归网）。
+{
+  const bm = await import('./lib/index.js')
+  const DAY = 86_400_000
+  const now = Date.now()
+  const mk = (o) => ({ id: 'x', level: 'fact', title: null, content: '', keywords: [], importance: 1, created_at: now, updated_at: now, ...o })
+
+  // 1) 平滑衰减：连续、单调、无档位断崖
+  check('decay: 0d → 1', bm.decayWeight(0, 30) === 1, String(bm.decayWeight(0, 30)))
+  check('decay: half-life 30d → 0.5', Math.abs(bm.decayWeight(30 * DAY, 30) - 0.5) < 1e-9, String(bm.decayWeight(30 * DAY, 30)))
+  check('decay: 60d → 0.25', Math.abs(bm.decayWeight(60 * DAY, 30) - 0.25) < 1e-9, String(bm.decayWeight(60 * DAY, 30)))
+  check('decay: monotone decreasing', bm.decayWeight(1 * DAY, 30) > bm.decayWeight(30 * DAY, 30) && bm.decayWeight(30 * DAY, 30) > bm.decayWeight(400 * DAY, 30))
+  check('decay: no tier cliff at 180d (89d vs 91d 同为 ~0.13)', Math.abs(bm.decayWeight(89 * DAY, 30) - bm.decayWeight(91 * DAY, 30)) < 0.01 && bm.decayWeight(91 * DAY, 30) < 0.2)
+  check('decay: 长半衰期让老记忆不归零（365d 半衰期下 200d 仍 > 0.6）', bm.decayWeight(200 * DAY, 365) > 0.6, String(bm.decayWeight(200 * DAY, 365)))
+
+  // 2) 默认关：search() 不带 hybrid 时与旧公式一致（bm25 × recencyWeight）
+  {
+    const docs = [mk({ id: 'a', content: '端口约定 甲', importance: 1, updated_at: now - 10 * DAY }), mk({ id: 'b', content: '端口约定 乙 丙', importance: 1, updated_at: now - 200 * DAY })]
+    const legacy = bm.search('端口约定', docs, { now, k: 5, explain: true })
+    check('hybrid default off: legacy score = bm25 × recencyWeight', legacy.every((h) => Math.abs(h.explain.bm25 * h.explain.recencyWeight - h.score) < 0.02), JSON.stringify(legacy.map((h) => h.score)))
+    check('hybrid default off: no rrf in explain', legacy.every((h) => h.explain.rrf === undefined))
+  }
+
+  // 3) PRF 近邻路：换个说法也能捞回（BM25 字面搜不到、扩展词能搜到）
+  {
+    const docs = [
+      mk({ id: 'seed', content: '插件打架了怎么办', keywords: ['冲突排查', '钩子'] }),
+      mk({ id: 'syn', content: '冲突排查记录：钩子生命周期错了', keywords: ['冲突排查'] }),
+      mk({ id: 'noise', content: '完全无关的一条', keywords: ['无关'] }),
+    ]
+    const legacyIds = bm.search('插件打架', docs, { now, k: 10 }).map((h) => h.id)
+    const hybrid = bm.hybridSearch('插件打架', docs, { now, k: 10, explain: true })
+    check('PRF: 字面 BM25 只有种子条目', legacyIds.includes('seed') && !legacyIds.includes('syn'), JSON.stringify(legacyIds))
+    check('PRF: 混合召回靠近邻路捞回同义条目', hybrid.some((h) => h.id === 'syn'), JSON.stringify(hybrid.map((h) => h.id)))
+    check('PRF: 无关条目仍不出现', !hybrid.some((h) => h.id === 'noise'), JSON.stringify(hybrid.map((h) => h.id)))
+    check('PRF: explain 透出各路名次', hybrid.every((h) => h.explain !== undefined && typeof h.explain.rrf === 'number' && typeof h.explain.routeBm25 === 'number' && typeof h.explain.routePrf === 'number' && typeof h.explain.routeHeat === 'number'))
+    check('PRF: 种子（字面 + 近邻双命中）排在同义条目之前', hybrid[0].id === 'seed', JSON.stringify(hybrid.map((h) => h.id)))
+  }
+
+  // 4) 热度路：同样字面匹配时，常用条目上浮
+  {
+    const docs = [
+      mk({ id: 'hot', content: '端口约定 甲', hit_count: 50, last_accessed_at: now - 60_000 }),
+      mk({ id: 'cold', content: '端口约定 乙', hit_count: 0, last_accessed_at: null }),
+    ]
+    const hybrid = bm.hybridSearch('端口约定', docs, { now, k: 10, explain: true })
+    const hot = hybrid.find((h) => h.id === 'hot')
+    const cold = hybrid.find((h) => h.id === 'cold')
+    check('heat: 常用条目排在前面', hybrid[0].id === 'hot', JSON.stringify(hybrid.map((h) => h.id)))
+    check('heat: 热度路给出正向名次说明', hot.explain.routeHeat >= 0 && cold.explain.routeHeat > hot.explain.routeHeat, JSON.stringify({ hot: hot.explain.routeHeat, cold: cold.explain.routeHeat }))
+  }
+
+  // 5) 平滑衰减进入最终分：老而重要的条目不再被 0.08 一刀切
+  {
+    const oldLow = mk({ id: 'oldLow', content: '端口约定 老经验 补充说明 细节', importance: 1, updated_at: now - 400 * DAY, last_accessed_at: null })
+    const top = mk({ id: 'top', content: '端口约定', importance: 1, updated_at: now - 1 * DAY })
+    const legacy = bm.search('端口约定', [oldLow, top], { now, k: 5, explain: true }).find((h) => h.id === 'oldLow')
+    check('salience: 旧公式对 400 天老条目 0.08 一刀切', legacy.explain.recencyWeight === 0.08, String(legacy.explain.recencyWeight))
+    check('salience: 旧公式把 importance=1 的老条目分数压到接近零', legacy.score < 0.2, String(legacy.score))
+  }
+  {
+    // 用户决策（importance 3，365 天半衰期）放了 300 天仍保留过半权重；旧公式对 importance≥3 是硬豁免，
+    // 新公式用长半衰期近似同一语义，但对「重要且真的过期」能缓慢下探。
+    const decided = mk({ id: 'decided', content: '端口约定 决策', importance: 3, updated_at: now - 300 * DAY, last_accessed_at: null })
+    const hybrid = bm.hybridSearch('端口约定', [decided], { now, k: 5, explain: true })
+    check('salience: importance=3 的老条目混合衰减仍 > 0.5', hybrid[0].explain.decay > 0.5, String(hybrid[0].explain.decay))
+    const fresh = mk({ id: 'fresh', content: '端口约定 新条目', importance: 1, updated_at: now - 1 * DAY })
+    const h2 = bm.hybridSearch('端口约定', [fresh], { now, k: 5, explain: true })
+    check('salience: 新条目权重在 (0,1] 区间', h2[0].explain.decay > 0 && h2[0].explain.decay <= 1, String(h2[0].explain.decay))
+  }
+
+  // 6) 命中链路（keywordHitScore）也支持平滑衰减开关
+  //    注意：命中链路有「超级匹配」豁免（≥0.85×本轮最高分不衰减），所以必须让弱条目
+  //    真的落在榜首的 85% 之外，否则两边的 w 都是 1、看不出衰减口径差异。
+  {
+    // 榜首必须明显强：命中全部 3 个 bigram；弱条目只命中 2 个，才落得到「≥0.85×最高分」豁免之外。
+    // （命中链路的 raw 只看向量里有没有该词项，不看文档内词频——所以靠命中面大小分强弱。）
+    const docs = [
+      mk({ id: 'strong', content: '端口约定端口约定端口约定', importance: 1, last_accessed_at: now - 1 * DAY }),
+      mk({ id: 'a', content: '端口约 甲乙丙丁戊己庚辛壬癸', importance: 1, last_accessed_at: now - 10 * DAY }),
+      mk({ id: 'b', content: '端口约 甲乙丙丁戊己庚辛壬癸', importance: 1, last_accessed_at: now - 400 * DAY }),
+    ]
+    const legacy = bm.keywordHitScore('端口约定', docs, { now, k: 5 })
+    const hybrid = bm.keywordHitScore('端口约定', docs, { now, k: 5, hybrid: true })
+    const la = legacy.find((h) => h.id === 'a')
+    const lb = legacy.find((h) => h.id === 'b')
+    const ha = hybrid.find((h) => h.id === 'a')
+    const hb = hybrid.find((h) => h.id === 'b')
+    // 旧口径：10 天 → 0.5 档、400 天 → 0.08 档（跳变）；两边都可比。
+    check('hit-chain: 旧口径 10d 落在 0.5 档、400d 落在 0.08 档', la !== undefined && lb !== undefined && Math.abs(la.score / lb.score - 0.5 / 0.08) < 0.5, JSON.stringify({ a: la?.score, b: lb?.score }))
+    // 新口径：同一对条目改用连续曲线，比值必须明显不同于分档比值（说明口径真的换了），且方向不变。
+    check('hit-chain: 平滑衰减下 10d 仍高于 400d', ha !== undefined && hb !== undefined && ha.score > hb.score, JSON.stringify({ a: ha?.score, b: hb?.score }))
+    check('hit-chain: 平滑衰减把 400d 压得比旧 0.08 档更狠', ha !== undefined && hb !== undefined && hb.score / ha.score < 0.08 / 0.5, JSON.stringify({ ratio: hb.score / ha.score }))
+  }
+
+  // 7) 出厂默认：开关关、RRF 常数 60
+  const { CONFIG_DEFAULTS, factoryDefaultOf } = await import('./lib/index.js')
+  check('config: hybridRecall 出厂默认关', CONFIG_DEFAULTS.hybridRecall === false && factoryDefaultOf({ key: 'hybridRecall' }) === false, String(CONFIG_DEFAULTS.hybridRecall))
+  check('config: rrfK 出厂默认 60', CONFIG_DEFAULTS.rrfK === 60 && factoryDefaultOf({ key: 'rrfK' }) === 60, String(CONFIG_DEFAULTS.rrfK))
+}
+
 // 信任门隔离收尾（#64）：env 装回、临时 home 清掉。
 if (savedTestEnvHome === undefined) delete process.env.MEOW_MEMORY_HOME
 else process.env.MEOW_MEMORY_HOME = savedTestEnvHome

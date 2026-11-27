@@ -31,6 +31,12 @@ export const CONFIG_DEFAULTS = {
   profileMax: 0,
   reflect: true,
   reflectTurns: 7,
+  /** 混合召回（默认关）：开启后 memory_search / 命中链路 / 自动注入都走「字面 BM25 +
+   *  PRF 近邻 + 使用热度」三路 RRF 融合，并把分档衰减换成连续半衰期曲线。
+   *  关掉＝旧行为逐位不变，出问题只关这一个开关即回退。 */
+  hybridRecall: false,
+  /** 混合召回的 RRF 常数：score = Σ 1/(rrfK + 名次)。60 为信息检索惯用值。 */
+  rrfK: 60,
   autoMigrate: true,
   /** 全局目录选择：''=默认（平台用户主目录）；预设标记或绝对路径见 home-dir.ts。
    *  恢复默认写入 ''（而非删字段）=回落平台默认目录。 */

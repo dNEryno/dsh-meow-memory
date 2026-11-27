@@ -32,6 +32,7 @@
 - memory_search.out.hits.project: 项目归属；""=未标记；全局信息为"全局"。
 - memory_search.out.hits.updated_at: 记忆时间戳（最后更新时间，毫秒）。
 - memory_search.out.hits.explain: bm25 关键词原始分（importance/recencyWeight/status 随行返回，不单独描述）。
+- memory_search.out.hits.explain.route: 混合召回三路名次（routeBm25 字面 / routePrf 近邻扩展 / routeHeat 使用热度，0=该路未召回）+ rrf 融合分 + decay 平滑衰减权重；开关关闭时不返回。
 
 ### memory_find_similar
 

@@ -27,6 +27,9 @@ export interface Doc {
   /** #91：最后使用时间（自动注入/检索命中时刷新）。衰减按"多久没用过"而非
    *  "多久没被编辑"——从未被用（null/缺省）回退 updated_at。 */
   last_accessed_at?: number | null
+  /** 累计命中次数（db.bumpHit 累加）：混合召回的「热度路」用它把常用条目往上抬。
+   *  旧调用方不传 = 0，不参与热度排名靠前。 */
+  hit_count?: number
 }
 
 // CJK 类：汉字（\p{Script=Han} 覆盖基本区+Ext A~I）+ 假名 + 日文词内符号（々 叠字 / ー
@@ -247,6 +250,34 @@ export function recencyWeight(ageMs: number): number {
   return 0.08
 }
 
+/** 平滑衰减（hybridRecall 开启时替代 recencyWeight 的分档跳变）：
+ *  weight = 2^(-ageDays / halfLifeDays)，连续、单调、无档位断崖。
+ *  - ageMs=0 → 1；ageMs=halfLife → 0.5；ageMs=2×halfLife → 0.25。
+ *  - halfLifeDays 由 importance 分档给出（见 salienceHalfLife），让"重要且长期有效"
+ *    的条目衰减得慢——旧实现把 180 天以上统一打到 0.08，好记忆被一刀切埋掉。
+ *  - 非法输入（NaN/负 halfLife）兜底 0，避免污染排序。 */
+export function decayWeight(ageMs: number, halfLifeDays: number): number {
+  if (!(halfLifeDays > 0)) return 0
+  if (!(ageMs > 0)) return 1
+  return Math.pow(2, -ageMs / 86_400_000 / halfLifeDays)
+}
+
+/** importance → 半衰期（天）。importance 越高，记忆越"长期"，衰减越慢：
+ *  1 → 30 天（细碎事实，快速过期）、2 → 90 天、3 → 365 天（用户决策/规则）、
+ *  4 → 730 天（红线/准则，两年才掉一半）。缺省/越界按 1 档处理。 */
+export function salienceHalfLife(importance: number): number {
+  if (importance >= 4) return 730
+  if (importance >= 3) return 365
+  if (importance >= 2) return 90
+  return 30
+}
+
+/** 综合显著性权重：importance 决定半衰期，ageMs 决定掉多少。
+ *  importance=4 的老条目（730 天半衰期）400 天不上场仍保留 ~0.68，不再被 0.08 埋掉。 */
+export function salience(importance: number, ageMs: number): number {
+  return decayWeight(ageMs, salienceHalfLife(importance))
+}
+
 export interface RankedHit {
   id: string
   level: string
@@ -258,8 +289,20 @@ export interface RankedHit {
   /** 分项得分（#51，explain=true 时才有）：bm25=关键词原始分、importance=条目重要度、
    *  recencyWeight=艾宾浩斯权重（importance≥3 或分数贴近榜首时不衰减，恒 1）、
    *  score=最终分（bm25 × recencyWeight）。状态过滤（active/stale）是检索前的二值
-   *  过滤、不进打分，工具层在 explain 里补 status 字段。 */
-  explain?: { bm25: number; importance: number; recencyWeight: number; score: number }
+   *  过滤、不进打分，工具层在 explain 里补 status 字段。
+   *  hybridRecall 开启时额外带三路名次（0=该路未召回，越大越靠后）与融合分：
+   *  routeBm25 / routePrf / routeHeat / rrf / decay。 */
+  explain?: {
+    bm25: number
+    importance: number
+    recencyWeight: number
+    score: number
+    routeBm25?: number
+    routePrf?: number
+    routeHeat?: number
+    rrf?: number
+    decay?: number
+  }
 }
 
 export interface SearchOptions {
@@ -270,6 +313,11 @@ export interface SearchOptions {
   explain?: boolean
   /** #122：命中链路停用词扩展（内置中文功能词表拦不住的领域流程词，如「拍板」「测试」）。 */
   stopwords?: string[]
+  /** 混合召回开关（默认关＝旧行为逐位不变）：开启后走 hybridSearch 的三路 RRF 融合，
+   *  并把分档衰减换成 decayWeight 平滑曲线。 */
+  hybrid?: boolean
+  /** 混合召回的 RRF 常数（默认 60）：score = Σ 1/(rrfK + routeRank)。 */
+  rrfK?: number
 }
 
 /**
@@ -277,6 +325,8 @@ export interface SearchOptions {
  * 条目豁免衰减。返回按最终分降序。
  */
 export function search(query: string, docs: Doc[], opts: SearchOptions = {}): RankedHit[] {
+  // 混合召回开关开着 → 三路 RRF + 平滑衰减；关着 → 下面这套旧公式逐位不变。
+  if (opts.hybrid === true) return hybridSearch(query, docs, opts)
   const k = opts.k ?? 5
   const now = opts.now === undefined ? Date.now() : opts.now
   const q = tokenize(query)
@@ -352,6 +402,140 @@ export function search(query: string, docs: Doc[], opts: SearchOptions = {}): Ra
  * - 艾宾浩斯按记忆时间戳（updated_at）衰减，importance≥3 或超级匹配（≥0.85×本轮最高交集分）豁免；
  * - importance 权重 = 1 + (importance-1)×0.25（3 星 ×1.5）；title 被命中 ×1.2。
  */
+export function hybridSearch(query: string, docs: Doc[], opts: SearchOptions = {}): RankedHit[] {
+  const k = opts.k ?? 5
+  const now = opts.now === undefined ? Date.now() : opts.now
+  const rrfK = opts.rrfK ?? 60
+  const q = tokenize(query)
+  if (q.length === 0 || docs.length === 0) return []
+
+  const n = docs.length
+  const docToks = docs.map((d) => tokenize(docText(d)))
+  const avgdl = docToks.reduce((s, t) => s + t.length, 0) / n || 1
+  const df = new Map<string, number>()
+  const tf: Array<Map<string, number>> = []
+  for (const toks of docToks) {
+    const m = new Map<string, number>()
+    const seen = new Set<string>()
+    for (const t of toks) {
+      m.set(t, (m.get(t) ?? 0) + 1)
+      if (!seen.has(t)) {
+        seen.add(t)
+        df.set(t, (df.get(t) ?? 0) + 1)
+      }
+    }
+    tf.push(m)
+  }
+  const k1 = 1.5
+  const b = 0.75
+  /** 按「词项→权重」算 BM25 原始分；权重 <1 时按词频折算（PRF 扩展词权重下调）。 */
+  const bm25Of = (terms: Map<string, number>): number[] =>
+    docs.map((_, di) => {
+      let s = 0
+      const len = docToks[di].length
+      for (const [term, tw] of terms) {
+        const f = tf[di].get(term)
+        if (!f) continue
+        const idf = Math.log(1 + (n - (df.get(term) ?? 0) + 0.5) / ((df.get(term) ?? 0) + 0.5))
+        s += tw * idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + (b * len) / avgdl)))
+      }
+      return s
+    })
+
+  // 路 A —— 字面 BM25（与 search() 同一套打分，仅在混合时改融合方式）
+  const qTf = new Map<string, number>()
+  for (const t of q) qTf.set(t, (qTf.get(t) ?? 0) + 1)
+  const rawA = bm25Of(qTf)
+
+  // 路 B —— 伪相关反馈（PRF）近邻扩展：用路 A 头部命中的 keywords/title 反查，
+  // 解决「同一个意思换个说法就搜不到」——字面不通、语义相邻的条目借扩展词被召回。
+  const seedCount = Math.min(3, n)
+  const seedIdx = rawA.map((v, i) => [v, i] as const).filter(([v]) => v > 0).sort((x, y) => y[0] - x[0]).slice(0, seedCount).map(([, i]) => i)
+  const expand = new Map<string, number>()
+  for (const si of seedIdx) {
+    for (const kw of docs[si].keywords ?? []) {
+      for (const t of tokenize(kw)) if (!qTf.has(t) && !expand.has(t)) expand.set(t, 0.6)
+    }
+    for (const t of tokenize(docs[si].title ?? '')) if (!qTf.has(t) && !expand.has(t)) expand.set(t, 0.35)
+  }
+  const rawB = expand.size > 0 ? bm25Of(expand) : new Array<number>(n).fill(0)
+
+  // 路 C —— 使用热度：hit_count 取对数压差 + 按最后使用时间衰减（90 天半衰期）。
+  // 只在有命中次数的条目之间排名；零命中的排在全部候选之后（名次大 = 更差）。
+  const heatOf = docs.map((d) => {
+    const hits = d.hit_count ?? 0
+    if (hits <= 0) return 0
+    const age = now === null ? 0 : Math.max(0, now - (d.last_accessed_at ?? d.updated_at))
+    return Math.log1p(hits) * decayWeight(age, 90)
+  })
+
+  // 候选 = 被文本两路召回过的条目（热度路只做上浮，不把纯热度无关条目拉进来）
+  const cand: number[] = []
+  for (let di = 0; di < n; di++) if (rawA[di] > 0 || rawB[di] > 0) cand.push(di)
+  if (cand.length === 0) return []
+
+  const rankOf = (score: (di: number) => number, onlyPositive: boolean): Map<number, number> => {
+    const ordered = [...cand].sort((x, y) => {
+      const sx = score(x)
+      const sy = score(y)
+      if (sy !== sx) return sy - sx
+      return docs[x].id < docs[y].id ? -1 : docs[x].id > docs[y].id ? 1 : 0
+    })
+    const m = new Map<number, number>()
+    let rank = 0
+    for (const di of ordered) {
+      if (onlyPositive && !(score(di) > 0)) continue
+      rank += 1
+      m.set(di, rank)
+    }
+    return m
+  }
+  const rBm25 = rankOf((di) => rawA[di], true)
+  const rPrf = rankOf((di) => rawB[di], true)
+  // 热度：有命中的按热度排；零命中的统一排在「有命中数 + 1」之后
+  const rHeat = rankOf((di) => heatOf[di], true)
+  const heatBase = rHeat.size + 1
+  for (const di of cand) if (!rHeat.has(di)) rHeat.set(di, heatBase)
+
+  const hits: RankedHit[] = []
+  for (const di of cand) {
+    const decay = salience(docs[di].importance, now === null ? 0 : Math.max(0, now - (docs[di].last_accessed_at ?? docs[di].updated_at)))
+    const boost = 1 + Math.min(0.5, 0.02 * Math.log1p(docs[di].hit_count ?? 0))
+    const ri = [rBm25.get(di), rPrf.get(di), rHeat.get(di)]
+    let rrf = 0
+    for (const r of ri) if (r !== undefined && r > 0) rrf += 1 / (rrfK + r)
+    const score = rrf * decay * boost
+    if (score <= 0) continue
+    hits.push({
+      id: docs[di].id,
+      level: docs[di].level,
+      title: docs[di].title,
+      content: docs[di].content,
+      importance: docs[di].importance,
+      updated_at: docs[di].updated_at,
+      score,
+      ...(opts.explain === true
+        ? {
+            explain: {
+              bm25: Math.round(rawA[di] * 1000) / 1000,
+              importance: docs[di].importance,
+              // 混合模式里没有分档衰减，这一格填实际生效的平滑权重（语义=「用这条时打的折扣」）
+              recencyWeight: Math.round(decay * 1000) / 1000,
+              score: Math.round(score * 1000) / 1000,
+              routeBm25: rBm25.get(di) ?? 0,
+              routePrf: rPrf.get(di) ?? 0,
+              routeHeat: rHeat.get(di) ?? 0,
+              rrf: Math.round(rrf * 1000) / 1000,
+              decay: Math.round(decay * 1000) / 1000,
+            },
+          }
+        : {}),
+    })
+  }
+  hits.sort((a, b2) => (b2.score - a.score) || (a.updated_at - b2.updated_at))
+  return hits.slice(0, k)
+}
+
 export function keywordHitScore(query: string, docs: Doc[], opts: SearchOptions = {}): RankedHit[] {
   const k = opts.k ?? 2
   const now = opts.now === undefined ? Date.now() : opts.now
@@ -409,7 +593,11 @@ export function keywordHitScore(query: string, docs: Doc[], opts: SearchOptions 
     const coverage = len > 0 ? overlap / Math.min(len, qLen) : 0
     let w = 1
     if (now !== null && docs[di].importance < 3 && !(raw[di] >= 0.85 * maxRaw)) {
-      w = recencyWeight(now - (docs[di].last_accessed_at ?? docs[di].updated_at)) // #91 同 search：按最后使用时间衰减
+      // #91 同 search：按最后使用时间衰减。混合召回开启时改连续曲线（importance 定半衰期），
+      // 关着时保持 9 档跳变 —— 两种口径都只在 importance<3 且非超级匹配时生效。
+      w = opts.hybrid === true
+        ? salience(docs[di].importance, now - (docs[di].last_accessed_at ?? docs[di].updated_at))
+        : recencyWeight(now - (docs[di].last_accessed_at ?? docs[di].updated_at))
     }
     const impW = 1 + (docs[di].importance - 1) * 0.25
     const titleHit = tokenize(docs[di].title ?? '').some((t) => qTf.has(t))
