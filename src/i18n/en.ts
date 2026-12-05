@@ -109,6 +109,8 @@ export const en: Record<UiKey, string> = {
   'settings.field.rrfK.hint': 'Only used while hybrid recall is on: rank weight = 1/(k+rank); a larger k evens out the three routes, the customary value is 60',
   'settings.field.reflect.label': 'Automatic reflection',
   'settings.field.reflect.hint': 'Review memory automatically after a task ends',
+  'settings.field.reinject.label': 'Re-inject memory after compaction',
+  'settings.field.reinject.hint': 'Re-injects the long-term memory block after context compaction lands. Turn off to stop the bleeding when a third-party compactor cuts frequently (each cut triggered one full re-injection); note that a large official compaction will then also no longer restore the block',
   'settings.field.reflectTurns.label': 'Reflection trigger turns',
   'settings.field.reflectTurns.hint': 'Consecutive tool steps inside one task needed to trigger at the end',
   'settings.field.privacyEnabled.label': 'Privacy preference',

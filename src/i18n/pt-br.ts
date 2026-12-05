@@ -100,6 +100,8 @@ export const ptBr: Record<UiKey, string> = {
   'settings.field.rrfK.hint': 'Só vale com a recuperação híbrida ligada: peso por posição = 1/(k+posição); quanto maior o k, mais equilibradas as três rotas; o valor habitual é 60',
   'settings.field.reflect.label': 'Reflexão automática',
   'settings.field.reflect.hint': 'Revisa a memória automaticamente quando a tarefa termina',
+  'settings.field.reinject.label': 'Reinjetar memória após compactação',
+  'settings.field.reinject.hint': 'Reinjeta o bloco de memória de longo prazo depois que a compactação do contexto é aplicada. Desative para conter o desperdício quando um compactador de terceiros corta com frequência (cada corte disparava uma reinjeção completa); note que uma compactação grande oficial também não restaurará mais o bloco',
   'settings.field.reflectTurns.label': 'Rodadas para disparar a reflexão',
   'settings.field.reflectTurns.hint': 'Passos de ferramenta seguidos dentro de uma tarefa para disparar no fim',
   'settings.field.privacyEnabled.label': 'Preferência de privacidade',

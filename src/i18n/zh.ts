@@ -98,6 +98,8 @@ export const zh: Record<UiKey, string> = {
   'settings.field.rrfK.hint': '仅混合召回开启时生效：名次权重 = 1/(k+名次)，k 越大三路越平均，常用惯用值 60',
   'settings.field.reflect.label': '自动反思',
   'settings.field.reflect.hint': '任务结束后自动回顾记忆',
+  'settings.field.reinject.label': '压缩后重新注入记忆',
+  'settings.field.reinject.hint': '上下文压缩落地后重新注入长期记忆块。装了第三方压缩插件（少量多次切刀，每刀都触发一次重注入）的用户建议关闭止损；代价是官方大压缩把记忆块压掉后也不会再补',
   'settings.field.reflectTurns.label': '反思触发轮数',
   'settings.field.reflectTurns.hint': '单任务内连续工具步达到该值才在结束时触发',
   'settings.field.privacyEnabled.label': '隐私倾向',

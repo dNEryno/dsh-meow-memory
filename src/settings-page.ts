@@ -102,6 +102,7 @@ const FIELDS: GroupSpec[] = [
     title: 'settings.group.reflect',
     fields: [
       { key: 'reflect', label: 'settings.field.reflect.label', type: 'bool', hint: 'settings.field.reflect.hint' },
+      { key: 'reinject', label: 'settings.field.reinject.label', type: 'bool', hint: 'settings.field.reinject.hint' },
       { key: 'reflectTurns', label: 'settings.field.reflectTurns.label', type: 'num', hint: 'settings.field.reflectTurns.hint' },
     ],
   },
@@ -395,7 +396,11 @@ export function MemorySettingsSection(props: { scope: any }): any {
     // 同样算覆盖，与 reset 写入出厂默认的语义对齐）；无出厂默认的字段（promptLang，
     // 语义=未设置）沿用"user 层有该键即已覆盖"。
     const def = factoryDefaultOf(spec)
-    const overridden = def === undefined ? inUserLayer(snap.user, spec) : !jsonEqual(raw, def)
+    // #132：delegate.model/effort 出厂默认是 ""，宿主 resolveConfig 归一化把空串读成
+    // undefined——字面比较恒不等 → 徽标恒「已覆盖」，「恢复默认」写回 "" 又被归一化
+    // 吃掉，死循环。resolved 视图缺字段=未设置=出厂默认，raw 缺席时按默认值参与比较。
+    const eqRaw = raw === undefined || raw === null ? def : raw
+    const overridden = def === undefined ? inUserLayer(snap.user, spec) : !jsonEqual(eqRaw, def)
     const isSuppress = spec.sub === 'dream' && spec.key === 'suppressWindows'
     const editingSuppress = isSuppress && suppressText !== null
     const mirrorText = typeof raw === 'string' ? raw : (spec.type === 'num' && typeof raw === 'number' ? String(raw) : '')
