@@ -107,7 +107,7 @@ export const zh: Record<UiKey, string> = {
   'settings.field.semanticModel.label': '语义模型',
   'settings.field.semanticModel.hint': '本地向量模型目录名，默认 Xenova/bge-small-zh-v1.5（512 维、约 24MB 量化版）；需已存在于 DSH 缓存目录下',
   'settings.field.semanticMinScore.label': '语义最低相似度',
-  'settings.field.semanticMinScore.hint': '只有余弦相似度高于此值的记忆才能靠语义路进入结果（默认 0.35）；调低更宽松但更容易混入弱相关条目',
+  'settings.field.semanticMinScore.hint': '只有余弦相似度高于此值的记忆才能靠语义路进入结果（默认 0.45）；调低更宽松但更容易混入弱相关条目',
   'settings.field.reflect.label': '自动反思',
   'settings.field.reflect.hint': '任务结束后自动回顾记忆',
   'settings.field.reinject.label': '压缩后重新注入记忆',

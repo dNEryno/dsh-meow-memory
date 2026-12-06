@@ -109,7 +109,7 @@ export const ptBr: Record<UiKey, string> = {
   'settings.field.semanticModel.label': 'Modelo semântico',
   'settings.field.semanticModel.hint': 'Nome do diretório de um modelo de embedding local, padrão Xenova/bge-small-zh-v1.5 (512 dimensões, ~24MB quantizado); precisa já existir no diretório de cache do DSH',
   'settings.field.semanticMinScore.label': 'Similaridade mínima',
-  'settings.field.semanticMinScore.hint': 'Só entram nos resultados pela rota semântica as memórias com cosseno acima deste valor (padrão 0.35); baixar deixa mais permissivo, mas traz entradas fracamente relacionadas',
+  'settings.field.semanticMinScore.hint': 'Só entram nos resultados pela rota semântica as memórias com cosseno acima deste valor (padrão 0.45); baixar deixa mais permissivo, mas traz entradas fracamente relacionadas',
   'settings.field.reflect.label': 'Reflexão automática',
   'settings.field.reflect.hint': 'Revisa a memória automaticamente quando a tarefa termina',
   'settings.field.reinject.label': 'Reinjetar memória após compactação',

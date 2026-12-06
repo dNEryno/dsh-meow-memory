@@ -118,7 +118,7 @@ export const en: Record<UiKey, string> = {
   'settings.field.semanticModel.label': 'Semantic model',
   'settings.field.semanticModel.hint': 'Directory name of a local embedding model, default Xenova/bge-small-zh-v1.5 (512 dimensions, ~24MB quantized); it must already exist in the DSH cache directory',
   'settings.field.semanticMinScore.label': 'Minimum semantic score',
-  'settings.field.semanticMinScore.hint': 'Only memories whose cosine similarity exceeds this value may enter results through the semantic route (default 0.35); lowering it is more permissive but lets weakly related entries in',
+  'settings.field.semanticMinScore.hint': 'Only memories whose cosine similarity exceeds this value may enter results through the semantic route (default 0.45); lowering it is more permissive but lets weakly related entries in',
   'settings.field.reflect.label': 'Automatic reflection',
   'settings.field.reflect.hint': 'Review memory automatically after a task ends',
   'settings.field.reinject.label': 'Re-inject memory after compaction',
