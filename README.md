@@ -63,6 +63,25 @@ dsh plugin --profile web add github:coutogilson/dsh-meow-memory
 
 3. 重启 `dsh web`。新会话自动加载插件。
 
+### 语义召回与精排的本地模型（可选）
+
+仓库里**不含**模型文件——两个模型合计约 401 MB，塞进 git 会让每次 clone 都变慢，GitHub 单文件又限制 100 MB。模型是公开权重，用脚本现下即可：
+
+```sh
+node scripts/fetch-models.mjs
+```
+
+默认下到 `<DSH_HOME>/cache/dsh-knowledge/local-models/Xenova`（与 dsh-knowledge 共用同一份，不会各存 400 MB）。实测约 15 MB/s，全量 401 MB 一分钟级；已存在且大小相符的文件自动跳过。
+
+| 模型 | 体积 | 作用 |
+|---|---|---|
+| `Xenova/bge-small-zh-v1.5` | 113.8 MB | 语义召回（512 维向量，找「换个说法」的记忆） |
+| `Xenova/bge-reranker-base` | 287.5 MB | 交叉精排（判「这条到底答没答」） |
+
+只下 q8 量化版（插件按 `dtype:'q8'` 加载，fp32 版用不上）。下载源按 modelscope → huggingface → hf-mirror 自动降级，可用 `--source` 指定、`--dir` 改目录、`--force` 重下。
+
+**模型缺失时插件不会崩**：语义与精排自动降级为纯词法检索，`memory_search` 的 note 会写明原因。
+
 ## 🔌 兼容性
 
 支持 **dsh 0.1.5**（含最新的 `0.1.5-rc.1`），同时向下兼容旧版本——升级 dsh 不需要改本插件，也不需要改任何配置。
@@ -116,11 +135,14 @@ dsh plugin --profile web add github:coutogilson/dsh-meow-memory
 | 工具 | 用途 |
 |---|---|
 | `memory_remember` | 写入一条记忆（必填 content/project/keywords/importance，自动去重合并） |
-| `memory_search` | 关键词检索（BM25 × 近期权重，支持 level/project/status/days 过滤） |
+| `memory_search` | 检索（BM25 × 近期权重；可选语义召回 + 交叉精排，支持 level/project/status/days 过滤） |
 | `memory_project` | 取回某项目的完整注入段落（**project 参数必填**） |
-| `memory_find_similar` | 查重与冲突检测 |
+| `memory_find_similar` | 查重与冲突检测（字面相似度 + 语义余弦融合） |
 | `memory_read` | 按 id 读取单条完整元数据 |
-| `memory_update` | 修正 status / importance / goal / keywords |
+| `memory_update` | 修正 status / importance / goal / keywords（归档重要条目须给 `successor_id`） |
+| `memory_audit` | 只读体检：跨层重复对 / 冷条目 / 归档清单，不改任何数据 |
+| `memory_restore` | 把归档或完结的记忆复活为 active |
+| `memory_merge` | 合并两条同义记忆（同层或跨层，自动执行；被并的那条转为 archived 并指向幸存者） |
 | `memory_dream` | 手动触发本窗口的记忆整理 |
 | `memory_home` | 查看 / 切换全局数据目录 |
 

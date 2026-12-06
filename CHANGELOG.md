@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.33.10：模型不再靠手工下载 —— 一条命令从国内源拉齐
+
+- **问题**：语义召回（`bge-small-zh-v1.5` 113.8 MB）与交叉精排（`bge-reranker-base` 287.5 MB）合计 401 MB，仓库里一个模型文件都没有——weights 是公开的，但换台机器要装时，先前只能在对话里问「模型在哪、怎么弄」。三个源实测速度差 200 倍：
+
+  | 源 | 同一 24 MB 文件实测 |
+  |---|---|
+  | modelscope | 约 15.6 MB/s（首选） |
+  | huggingface | 约 210 KB/s |
+  | hf-mirror | 约 68 KB/s（实测会 308 跳回 HF 官方 CDN，没起到加速作用） |
+
+- **改法**：新增 `scripts/fetch-models.mjs`，按 modelscope → huggingface → hf-mirror 自动降级下载，只拉 q8 量化版（插件按 `dtype:'q8'` 加载，fp32 版用不上）。默认下到 `<DSH_HOME>/cache/dsh-knowledge/local-models/Xenova`，与 dsh-knowledge 共用同一份，避免两个插件各存 400 MB。
+- **校验**：每个文件带期望字节数，大小不符即报错不静默；已存在且大小相符的自动跳过（`--force` 重下，`--source` 指定单源，`--dir` 改目录）。
+- **踩坑**：Node 的 `fetch`（undici）会保留 keep-alive 连接，脚本下完不退出，看起来像卡死——必须显式 `process.exit()`。
+- **顺带**：README 安装章节补「语义召回与精排的本地模型」小节（体积表、下载命令、缺模型时的降级行为）；工具表补齐到 11 个（原先只列 8 个，漏了 `memory_audit` / `memory_restore` / `memory_merge`）。
+- **校验结果**：`node scripts/fetch-models.mjs --dir <临时目录>` → 11 个文件全部经 modelscope 下载成功、字节数与期望逐一相符、exit 0。
+
 ## 0.33.9：写入判重接精排——换个说法写同一件事，从此合得掉
 
 - **问题**：写入判重只有两把字面/余弦尺子。`similarity >= 0.8`（bigram Jaccard）只看字面重合，换个说法就掉到 0.1~0.3；语义那条线卡在 `cos >= 0.95 且 字面 >= 0.35`，而「同一件事换个说法」的余弦通常落在 0.90~0.95、字面远不到 0.35——正好从两条线的缝里漏过去，于是每次重写都长出一条新记忆，库里的重复就是这样一条条攒出来的。实测：重写一条已有 lesson，确实新增了第二条。
