@@ -50,7 +50,7 @@ import {
   shortSessionId,
   type DreamConfig,
 } from './dream.js'
-import { buildHitInjection, buildInjection, buildReinjection, clearReinjectPending, isReinjectPending, isTrivialMessage, markAccessed, markReinjectPending, markSearched, readProjectQueried, readSeen, readInjected, releaseSeen, takeArchiveReceipt } from './inject.js'
+import { buildHitInjection, buildHitSemanticRanks, buildInjection, buildReinjection, clearReinjectPending, isReinjectPending, isTrivialMessage, markAccessed, markReinjectPending, markSearched, readProjectQueried, readSeen, readInjected, releaseSeen, takeArchiveReceipt } from './inject.js'
 import { migrateLegacy } from './migrate.js'
 import { buildReflectMessage, consecutiveToolSteps, PLUGIN_SOURCE, REFLECT_MARKER, scanTurn } from './reflect.js'
 import { isMeowSource } from './source.js'
@@ -1883,7 +1883,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
               .filter((b: { type?: string; text?: string }) => b.type === 'text' && typeof b.text === 'string')
               .map((b: { text?: string }) => b.text ?? '')
               .join(' ')
-        const hit = buildHitInjection(db, ws, sid, text, {
+        const hitOpts = {
           hitTopK: resolved.hitTopK,
           hitStopwords: resolved.hitStopwords,
           titleMax: resolved.titleMax,
@@ -1892,6 +1892,21 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
           skipTrivial: resolved.skipTrivial,
           queryRewrite: resolved.queryRewrite,
           previousText,
+        }
+        // 语义路（#semantic）：命中链路与 memory_search 同口径。向量必须在这里
+        // （异步阶段）先算好——buildHitInjection 是同步的，测试也按同步用它。
+        // 关着或不就绪时不 spawn、不等待，行为逐位等同纯词法。
+        let semanticRanks: ReturnType<typeof buildHitSemanticRanks> extends Promise<infer T> ? T : never = undefined
+        // 琐碎消息本轮根本不会检索（buildHitInjection 立刻返回 null），别为它编码。
+        const trivialForSemantic = resolved.skipTrivial === true && isTrivialMessage(text)
+        const semIndex = !trivialForSemantic && resolved.semanticRecall === true ? semanticIndexFor(ws) : undefined
+        if (semIndex !== undefined) {
+          const prepared = await buildHitSemanticRanks(semIndex, db, ws, sid, text, hitOpts, resolved.projectDir)
+          semanticRanks = prepared
+        }
+        const hit = buildHitInjection(db, ws, sid, text, {
+          ...hitOpts,
+          ...(semanticRanks === undefined ? {} : { semanticRanks: semanticRanks.ranks, rrfK: resolved.rrfK, semanticMinScore: resolved.semanticMinScore }),
         }, resolved.projectDir)
         // ③ 归档回执：整理轮收走的条目必须让用户看见（归档不可逆、检索层直接滤掉）。
         // 读后即清，只报一次；琐碎消息（「好」「继续」）不算一个合适的播报时机，留着下一条。
@@ -1911,7 +1926,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
             : { text: `${receiptLine}\n\n${hit.text}`, injectedIds: hit.injectedIds }
         try {
           const trivial = trivialNow
-          appendFileSync(join(ws, resolved.projectDir, 'dream-debug.log'), `[${new Date().toISOString()}] hit-chain pid=${process.pid} sid=${shortSessionId(sid)} textLen=${text.length} hit=${hit === null ? 'null' : 'yes'}${trivial ? ' skip=trivial' : ''}${resolved.queryRewrite && text.trim().length <= 8 && previousText !== '' ? ' rewrite=on' : ''} budget=${resolved.hitMaxChars}${receiptLine === '' ? '' : ' receipt=yes'}\n`)
+          appendFileSync(join(ws, resolved.projectDir, 'dream-debug.log'), `[${new Date().toISOString()}] hit-chain pid=${process.pid} sid=${shortSessionId(sid)} textLen=${text.length} hit=${hit === null ? 'null' : 'yes'}${trivial ? ' skip=trivial' : ''}${resolved.queryRewrite && text.trim().length <= 8 && previousText !== '' ? ' rewrite=on' : ''} budget=${resolved.hitMaxChars}${receiptLine === '' ? '' : ' receipt=yes'}${semanticRanks === undefined ? '' : ` sem=${semanticRanks.ranks.length} semPending=${semanticRanks.pending}`}\n`)
         } catch { /* 日志失败不阻塞 */ }
         if (hitWithReceipt !== null) {
           const rewritten = [...decision.messages]
@@ -2577,7 +2592,7 @@ export { parseModelSpec, REFLECT_DELEGATE_MARKER, REFLECT_DONE_DELEGATE_MARKER, 
 export { collectDreamStates, headerOf, type PersistedSessionLike } from './dream-signal.js'
 export { MemoryDb, memoryDbPath, getDb, closeAllDbs, backupMemoryDb, LEVELS, newId, PROJECT_SUBCATEGORIES, projectList, projectCovers, projectLabel, relativeTime, isGlobalProject, isGlobalScope, globalProjectMarker, GLOBAL_PROJECT_CANON, GLOBAL_PROJECT_CANON_EN } from './db.js'
 export { migrateLegacy } from './migrate.js'
-export { buildHitInjection, buildInjection, buildReinjection, buildProjectSectionText, readSeen, markSearched, markAccessed, readInjected, markInjected, markProjectQueried, readProjectQueried, markWritten, readWritten, markReinjectPending, clearReinjectPending, isReinjectPending, isTrivialMessage, rewriteShortQuery, readArchiveReceipt, setArchiveReceipt, takeArchiveReceipt, MAX_REINJECT_PROJECTS, MAX_REINJECT_WRITTEN, sessionsFile, getCurrentProject, setCurrentProject, releaseSeen } from './inject.js'
+export { buildHitInjection, buildHitSemanticRanks, hitCandidates, hitSearchQuery, buildInjection, buildReinjection, buildProjectSectionText, readSeen, markSearched, markAccessed, readInjected, markInjected, markProjectQueried, readProjectQueried, markWritten, readWritten, markReinjectPending, clearReinjectPending, isReinjectPending, isTrivialMessage, rewriteShortQuery, readArchiveReceipt, setArchiveReceipt, takeArchiveReceipt, MAX_REINJECT_PROJECTS, MAX_REINJECT_WRITTEN, sessionsFile, getCurrentProject, setCurrentProject, releaseSeen } from './inject.js'
 export { buildReflectMessage, consecutiveToolSteps, scanTurn } from './reflect.js'
 export { tokenize, stemEn, search, hybridSearch, keywordHitScore, findSimilar, topicDrift, recencyWeight, decayWeight, salience, salienceHalfLife } from './bm25.js'
 export { DEFAULT_SEMANTIC_MODEL, BGE_QUERY_INSTRUCTION, poolingForModel, queryTextOf, semanticTextOf, hashSemanticText, cosineSimilarity, encodeVector, decodeVector, createVectorStore, fuseRankings, type SemanticRank, type VectorStore } from './semantic.js'

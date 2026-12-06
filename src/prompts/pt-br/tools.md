@@ -41,6 +41,7 @@
 - memory_find_similar.param.k: Número de resultados.
 - memory_find_similar.param.content_max: Trunca o content de cada entrada neste comprimento, 0=texto completo.
 - memory_find_similar.out.hits.similarity: Similaridade de cosseno 0-1; quanto maior, mais próxima.
+- memory_find_similar.out.hits.semantic: Similaridade semântica 0-1 (presente apenas quando a recordação semântica está ligada). O cosseno literal não vê "mesmo sentido, palavras diferentes"; esta coluna cobre exatamente esse caso.
 
 ### memory_read
 
@@ -88,6 +89,15 @@
 - memory_restore.description: Traz uma memória arquivada ou obsoleta de volta para active, fazendo-a participar de novo da recuperação e da injeção. Use para arquivamento acidental, ou para uma memória antiga que se revelou importante. Entradas arquivadas nunca voltam sozinhas (as rodadas de dream tratam apenas de active), então este é o único caminho manual de recuperação.
 - memory_restore.param.id: id da memória (do relatório de memory_audit ou de memory_search com status="archived"; um id curto ambíguo falha e pede o id completo).
 - memory_restore.out.changed: Se o status realmente mudou (false e idempotente quando a linha já estava active).
+
+### memory_merge
+
+- memory_merge.description: Funde duas memórias duplicadas ou sinônimas em uma: a entrada id é fundida na entrada into, e id passa a archived com into registrado como seu successor — assim o arquivamento nunca fica órfão. Fusões no mesmo nível são sempre permitidas; entre níveis diferentes exige a recordação semântica ligada e cosseno semântico >=0.92 além de similaridade literal >=0.40, senão recusa. O content não é concatenado (costurar dois fatos distintos num parágrafo gera algo ilegível); apenas as keywords são unidas e a importance recebe o máximo. Para alterar o content, use memory_update.
+- memory_merge.param.id: O id da memória a ser absorvida (passa a archived).
+- memory_merge.param.into: O id da memória sobrevivente (precisa estar active).
+- memory_merge.out.survivor: Id completo da sobrevivente.
+- memory_merge.out.merged: Id completo da entrada absorvida.
+- memory_merge.out.merged_count: Quantidade de keywords da sobrevivente após a fusão.
 
 ### privacy
 

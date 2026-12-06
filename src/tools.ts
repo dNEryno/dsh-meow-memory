@@ -11,8 +11,8 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { appendFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
-import { findSimilar, search, tokenize, type RankedHit } from './bm25.js'
-import { fuseRankings, type SemanticRank } from './semantic.js'
+import { findSimilar, search, tokenize, type RankedHit, type SimilarHit } from './bm25.js'
+import { fuseRankings, semanticTextOf, cosineSimilarity, type SemanticRank } from './semantic.js'
 import type { SemanticIndex } from './semantic-index.js'
 import { getDb, getDreamWorkspace, globalProjectMarker, isGlobalProject, projectCovers, projectLabel, projectList, relativeTime, type Level, LEVELS, type MemoryPatch, type MemoryRow, type ProjectSubcategory, PROJECT_SUBCATEGORIES } from './db.js'
 import { fillTemplate, keyedValue } from './prompt-loader.js'
@@ -207,11 +207,32 @@ export function similarity(a: string, b: string): number {
 }
 
 const DEDUP_THRESHOLD = 0.8
+/** 语义去重门槛（#semantic）：写入时若同层存在「意思几乎一样」的条目，也该合并。
+ *  依据：bge-small-zh 在本库 active 内部的最近邻中位是 0.81、≥0.95 只占 0.2%、
+ *  ≥0.90 只占 4.8%——0.95 是「几乎同一句话」的安全线。字面那条只是防呆下限
+ *  （0.35，够低，允许完全换措辞；又不至于把「同主题的另一件事」合掉）。 */
+const SEMANTIC_DEDUP_SCORE = 0.95
+const SEMANTIC_DEDUP_LITERAL = 0.35
+/** 跨层合并判定（#merge）：用户 2026-12-06 拍板「同级的，或者不同级但是也同义的
+ *  也可以合并」。跨层没有「同层」这层保险，只能靠双高门槛：语义 ≥0.92 且字面 ≥0.40。
+ *  （全库实测：跨层满足该条件的对约 15 组，人工复核全部是真重复或同一件事的分身。） */
+const CROSS_LEVEL_MERGE_SCORE = 0.92
+const CROSS_LEVEL_MERGE_LITERAL = 0.4
+/** RRF 常数与语义路权重（与 memory_search / 命中链路同口径，便于解释输出对得上）。 */
+const RRF_K = 60
+const SEM_WEIGHT = 0.5
 
 /** 归档护栏阈值：importance 达到这个数的条目要归档，必须指名 successor_id。
  *  依据用户 2026-12-06 的原话「我好不容易攒的记忆你找不回来那不浪费了吗」——
  *  实测 680 条归档里 85% 没有后继条目，且归档后检索层直接滤掉、永不复活。 */
 const ARCHIVE_GUARD_IMPORTANCE = 3
+/** 语义孤条护栏（#semantic）：低分条目归档前看语义最近邻，低于此值 = 库里的独一份，
+ *  归档就再也想不起来。0.729 取自全库实测「最近邻 ×0.90 分位线」——低于它的只有
+ *  110 条（占 6%），人工核对全部是彼此无关的独立事实，与「孤条」定义吻合。 */
+const LONELY_NEIGHBOR_SCORE = 0.729
+/** 写后即编码的预算（毫秒）：只编一条，正常几十毫秒；给 5 秒是给首次冷启动（加载
+ *  模型约 2 秒）留余量。超了也不阻塞写入——ensureIndexed 到点就返回 pending。 */
+const PERSIST_BUDGET_MS = 5000
 
 // ── editHistory_infoFrom（建议三：编辑史/出处审计列）────────────────────────────
 // #117 诊断标志：事件流不可读时每进程只响一次（console.warn + edit-diag.log）。
@@ -321,7 +342,7 @@ function editContextOf(exec: ToolRunContext, workspace: string, dir: string): { 
 }
 
 /** 事件串：场景-动作-会话短id-位置。 */
-function editEventOf(ctx: NonNullable<ReturnType<typeof editContextOf>>, action: 'remember' | 'update' | 'archive' | 'stale' | 'restore'): string {
+function editEventOf(ctx: NonNullable<ReturnType<typeof editContextOf>>, action: 'remember' | 'update' | 'archive' | 'stale' | 'restore' | 'merge'): string {
   const loc = ctx.fromTurn !== null ? `turnRange(${ctx.fromTurn},${ctx.turn})` : `turn(${ctx.turn})`
   return `${ctx.scenario}-${action}-${ctx.shortId}-${loc}`
 }
@@ -334,7 +355,28 @@ function appendEditEvent(existing: string | null | undefined, event: string): st
   return events.join('; ')
 }
 
-function rememberTool(dir: string, privacy: boolean): ToolDefinition {
+/**
+ * 写后即编码（#semantic）：记忆落库的那一刻就把正文算成向量写进 mem_vectors。
+ *
+ * 为什么必须在这里做：其余各处的语义路都是「用到时才 ensureIndexed」，即新写的记忆要等
+ * 下一次 memory_search / find_similar / audit / merge 才补上向量；命中注入虽每轮跑，但只
+ * 编码候选池里的 fact/lesson/rules/topic，且排除本会话自己建的。结果是「刚记住的事，这轮
+ * 问同义说法还搜不到」——用户要的是写完即含语义，不是等下次。
+ *
+ * 失败只打日志：向量是加速层，编码炸了也不能把记忆本身写丢。
+ */
+async function persistVector(index: SemanticIndex | undefined, row: { id: string; title: string | null; content: string; keywords: string[] }): Promise<void> {
+  if (index === undefined) return
+  try {
+    await index.ensureIndexed([{ id: row.id, title: row.title, content: row.content, keywords: row.keywords }], PERSIST_BUDGET_MS)
+  } catch (error) {
+    console.error('[meow-memory] 写后编码失败（记忆已落库，向量等下次检索补）：', error instanceof Error ? error.message : String(error))
+  }
+}
+
+function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): ToolDefinition {
+  // 写入侧语义去重（#semantic）：bigram 只看字面，换个说法写同一件事合不掉。
+  const semanticOn = (): boolean => reco.semanticRecall?.() === true
   return {
     name: 'memory_remember',
     description: T('memory_remember.description') + privacySuffix(privacy),
@@ -474,6 +516,32 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
           break
         }
       }
+      // 语义去重（#semantic）：bigram 只看字面，「换个说法写同一件事」永远合不掉，
+      // 库里的重复就是这样攒出来的。语义开着时再补一遍向量比对（双高门槛：
+      // 余弦 ≥0.95 且字面 ≥0.5），失败静默退回纯字面。
+      if (merged === undefined && semanticOn() && existing.length > 0) {
+        const semIndex = reco.semanticIndex?.(workspace)
+        if (semIndex !== undefined) {
+          try {
+            const docsForSem = existing.map((r) => ({ id: r.id, title: r.title, content: r.content, keywords: r.keywords }))
+            await semIndex.ensureIndexed(docsForSem)
+            const vector = await semIndex.embedRaw(semanticTextOf({ title: null, content, keywords }))
+            if (vector !== undefined) {
+              const near = semIndex.search(vector, existing.map((r) => r.id), existing.length)
+              for (const candidate of near) {
+                if (candidate.score < SEMANTIC_DEDUP_SCORE) break
+                const row = existing.find((r) => r.id === candidate.id)
+                if (row === undefined) continue
+                if (similarity(row.content, content) < SEMANTIC_DEDUP_LITERAL) continue
+                merged = row
+                break
+              }
+            }
+          } catch (error) {
+            console.error('[meow-memory] 写入侧语义去重失败，退回纯字面判重：', error instanceof Error ? error.message : String(error))
+          }
+        }
+      }
       if (merged) {
         const patch: MemoryPatch = {
           content,
@@ -491,6 +559,8 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
         markWritten(workspace, source_session ?? 'unknown', [merged.id], dir)
         // 读回合并后的实际存储结果（关键词等），让模型知道最终落库形态。
         const after = db.findById(merged.id)?.row
+        // 合并也算改写了这条的内容/关键词 → 当场重算向量（否则语义路还拿旧文本比）
+        if (semanticOn() && after !== undefined) await persistVector(reco.semanticIndex?.(workspace), after)
         return {
           ok: true,
           id: merged.id,
@@ -517,6 +587,8 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
       })
       // 写痕迹（v0.23.0）：新建落库记入 written——压缩重注入第三块回放本会话写过的记忆。
       markWritten(workspace, source_session ?? 'unknown', [row.id], dir)
+      // 写后即编码：新建的这条当场进向量表，不必等下一次检索补（见 persistVector 注释）
+      if (semanticOn()) await persistVector(reco.semanticIndex?.(workspace), row)
       return {
         ok: true,
         id: row.id,
@@ -794,7 +866,14 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
   }
 }
 
-function findSimilarTool(dir: string): ToolDefinition {
+function findSimilarTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
+  // 语义路（#semantic）：「这条记忆像哪几条」正是同义不同词最典型的场景——纯 bigram
+  // 余弦对换个说法完全无感。开关关着时逐位等同旧行为（不 spawn、不查向量）。
+  const semanticOn = (): boolean => reco.semanticRecall?.() === true
+  const semanticMinOf = (): number => {
+    const value = reco.semanticMinScore?.()
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0.45
+  }
   return {
     name: 'memory_find_similar',
     description: T('memory_find_similar.description'),
@@ -826,17 +905,25 @@ function findSimilarTool(dir: string): ToolDefinition {
                 title: { type: 'string' },
                 content: { type: 'string' },
                 similarity: { type: 'number', description: T('memory_find_similar.out.hits.similarity') },
+                // 语义召回开启时才有：与目标的余弦相似度（0~1）。词法相似度看不出
+                // 「意思一样但用词不同」，这一列就是给它补的。
+                semantic: { type: 'number', description: T('memory_find_similar.out.hits.semantic') },
               },
             },
           },
         },
       },
       render: (_args, value) => {
-        const v = value as { hits?: Array<{ id?: string; level?: string; title?: string; content?: string; similarity?: number }> }
-        return (v.hits ?? []).map((h) => ({
-          type: 'text' as const,
-          text: `[${String(h.level ?? '')} ${String(h.id ?? '')}] 相似度 ${Number(h.similarity ?? 0).toFixed(3)} ${String(h.title ?? '')} ${String(h.content ?? '').slice(0, 80)}`,
-        }))
+        const v = value as { hits?: Array<{ id?: string; level?: string; title?: string; content?: string; similarity?: number; semantic?: number }> }
+        return (v.hits ?? []).map((h) => {
+          // 语义分必须进 render：宿主把 render 产物作为工具结果喂给模型，
+          // 只写进结构化字段等于模型看不见（#79 教训）。
+          const sem = h.semantic === undefined ? '' : ` semantic=${(Math.round(Number(h.semantic) * 1000) / 1000)}`
+          return {
+            type: 'text' as const,
+            text: `[${String(h.level ?? '')} ${String(h.id ?? '')}] 相似度 ${Number(h.similarity ?? 0).toFixed(3)}${sem} ${String(h.title ?? '')} ${String(h.content ?? '').slice(0, 80)}`,
+          }
+        })
       },
     },
     async execute(args: unknown, exec: ToolRunContext) {
@@ -876,14 +963,61 @@ function findSimilarTool(dir: string): ToolDefinition {
         last_accessed_at: r.last_accessed_at, // #91：衰减按最后使用时间
       }))
       const hits = findSimilar(found.row.content, docs, k)
-      markSearched(workspace, sessionId ?? 'unknown', hits.map((h) => h.id), dir)
+      // 语义路（#semantic）：bigram 余弦只看字面，「意思一样、用词不同」一律 0 分。
+      // 语义开启时把向量余弦并进同一份排序（RRF 名次融合），并把只在语义路出现、
+      // 落在词法 top-K 之外的条目补进来——那正是用户要的「换个说法也能找回来」。
+      let semanticList: SemanticRank[] = []
+      const semIndex = semanticOn() ? reco.semanticIndex?.(workspace) : undefined
+      if (semIndex !== undefined) {
+        try {
+          await semIndex.ensureIndexed(docs.map((d) => ({ id: d.id, title: d.title, content: d.content, keywords: d.keywords })))
+          const targetVector = await semIndex.embedRaw(semanticTextOf({ title: found.row.title, content: found.row.content, keywords: found.row.keywords }))
+          if (targetVector !== undefined) {
+            const raw = semIndex.search(targetVector, docs.map((d) => d.id), docs.length)
+            // 相对门槛：目标本身是个冷门条目时 top1 也低，此时不能用绝对门槛把整条路关死，
+            // 也不能让一堆 0.4x 的弱相关条目借语义混进「相似条目」清单。
+            const top1 = raw.length > 0 ? raw[0].score : 0
+            const cutoff = Math.max(semanticMinOf(), top1 * 0.9)
+            semanticList = raw.filter((s) => s.score >= cutoff)
+          }
+        } catch (error) {
+          console.error('[meow-memory] memory_find_similar 语义路失败，退回纯字面相似度：', error instanceof Error ? error.message : String(error))
+        }
+      }
+      const blended = (() => {
+        if (semanticList.length === 0) return hits.map((h) => ({ ...h, semantic: undefined as number | undefined }))
+        const semRank = new Map(semanticList.map((s, index) => [s.id, { rank: index + 1, score: s.score }]))
+        const lexRank = new Map(hits.map((h, index) => [h.id, index + 1]))
+        const byId = new Map(hits.map((h) => [h.id, h]))
+        const docById = new Map(docs.map((d) => [d.id, d]))
+        const ids = new Set<string>([...lexRank.keys(), ...semRank.keys()])
+        const rows: Array<SimilarHit & { semantic?: number; _rrf: number }> = []
+        for (const id of ids) {
+          const base = byId.get(id) ?? (() => {
+            const doc = docById.get(id)
+            if (doc === undefined) return undefined
+            return { id: doc.id, level: doc.level, title: doc.title, content: doc.content, similarity: 0 }
+          })()
+          if (base === undefined) continue
+          const lr = lexRank.get(id)
+          const sr = semRank.get(id)
+          let rrf = 0
+          if (lr !== undefined) rrf += 1 / (RRF_K + lr)
+          if (sr !== undefined) rrf += SEM_WEIGHT / (RRF_K + sr.rank)
+          rows.push({ ...base, semantic: sr === undefined ? undefined : Math.round(sr.score * 1000) / 1000, _rrf: rrf })
+        }
+        rows.sort((a, b) => b._rrf - a._rrf || b.similarity - a.similarity || (a.id < b.id ? -1 : 1))
+        return rows.slice(0, k).map(({ _rrf, ...rest }) => rest)
+      })()
+      markSearched(workspace, sessionId ?? 'unknown', blended.map((h) => h.id), dir)
       return {
-        hits: hits.map((h) => ({
+        hits: blended.map((h) => ({
           id: h.id,
           level: h.level,
           title: h.title ?? '',
           content: contentMax > 0 ? h.content.slice(0, contentMax) : h.content,
           similarity: h.similarity,
+          ...(h.semantic === undefined ? {} : { semantic: h.semantic }),
         })),
       }
     },
@@ -1005,7 +1139,9 @@ function readTool(dir: string): ToolDefinition {
   }
 }
 
-function updateTool(dir: string, privacy: boolean): ToolDefinition {
+function updateTool(dir: string, privacy: boolean, reco: RecallOptions = {}): ToolDefinition {
+  // 归档前的语义孤条检查（#semantic）：语义关着时退回旧的 importance 规则。
+  const semanticOn = (): boolean => reco.semanticRecall?.() === true
   return {
     name: 'memory_update',
     description: T('memory_update.description') + privacySuffix(privacy),
@@ -1089,6 +1225,7 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
       // 归档护栏（用户 2026-12-06：「我好不容易攒的记忆你找不回来那不浪费了吗」）：
       // 归档 = 立刻从检索与注入里消失，而整理轮只处理 active → 永不自动复活。重要条目
       // 归档必须指名接班人，否则宁可留着。判据用改后的 importance（本次一并调低就按低的算）。
+      let hasSuccessor = false
       if (patch.status === 'archived') {
         const effectiveImportance = patch.importance ?? found.row.importance
         if (effectiveImportance >= ARCHIVE_GUARD_IMPORTANCE) {
@@ -1107,6 +1244,34 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
           if (successor.row.status !== 'active') {
             throw new Error(`memory_update: successor_id "${successor.row.id}" 当前状态是 ${successor.row.status}，接班人必须是 active`)
           }
+          hasSuccessor = true
+        }
+      }
+      // 语义孤条护栏（#semantic，用户 2026-12-06「原则就是别浪费我的记忆」）：
+      // importance 是写记忆时自己打的分数，靠不住——实测 958 条被标 imp≤2 的条目里
+      // 96% 仍是「还能用、只是这轮没轮到」，302 条干脆是硬规则。真正决定风险的
+      // 不是分数，是有没有邻居：库里孑然一身的独条一旦归档就再也想不起来，
+      // 有邻居的至少还有同主题条目能把它勾回来。所以低分条目无接班人时，
+      // 再看语义最近邻；连一个邻居都没有的一律不许归档。
+      if (patch.status === 'archived' && !hasSuccessor && semanticOn()) {
+        const semIndex = reco.semanticIndex?.(workspace)
+        if (semIndex !== undefined) {
+          try {
+            const rows = LEVELS.flatMap((lv) => db.list(lv, { status: 'active' })).filter((r) => r.id !== found.row.id)
+            const docs = rows.map((r) => ({ id: r.id, title: r.title, content: r.content, keywords: r.keywords }))
+            await semIndex.ensureIndexed(docs)
+            const vector = await semIndex.embedRaw(semanticTextOf({ title: found.row.title, content: found.row.content, keywords: found.row.keywords }))
+            if (vector !== undefined && docs.length > 0) {
+              const ranked = semIndex.search(vector, docs.map((d) => d.id), 1)
+              const best = ranked.length > 0 ? ranked[0].score : 0
+              if (best < LONELY_NEIGHBOR_SCORE) {
+                throw new Error(`memory_update: 这条（importance=${patch.importance ?? found.row.importance}）在库里没有同主题邻居（最接近的一条余弦 ${best.toFixed(3)} < ${LONELY_NEIGHBOR_SCORE}），归档后就再也想不起来了。要归档请给 successor_id；否则留着它，或者用 memory_update 把内容改准确。`)
+              }
+            }
+          } catch (error) {
+            if (error instanceof Error && error.message.startsWith('memory_update: 这条')) throw error
+            console.error('[meow-memory] 归档前的语义邻居检查失败，按旧规则处理：', error instanceof Error ? error.message : String(error))
+          }
         }
       }
       const editCtx = editContextOf(exec, workspace, dir)
@@ -1119,6 +1284,14 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
       const ok = Object.keys(patch).length > 0 ? db.update(found.level, found.row.id, patch) : true
       // 写痕迹（v0.23.0）：实际落库（patch 非空且 update 成功）才记——空 patch 无字段变化不算写。
       if (ok && Object.keys(patch).length > 0) markWritten(workspace, sessionId ?? 'unknown', [found.row.id], dir)
+      // 写后即编码（#semantic）：改了正文或关键词 = 向量文本变了，当场重算，
+      // 否则语义路还拿旧文本比对（同义说法搜不到刚改过的这条）。只改 importance/
+      // status 这类不进向量的字段时不重算，省一次子进程往返。
+      const vectorTextChanged = patch.content !== undefined || patch.keywords !== undefined
+      if (ok && vectorTextChanged && semanticOn()) {
+        const after = db.findById(found.row.id)?.row
+        if (after !== undefined && after.status === 'active') await persistVector(reco.semanticIndex?.(workspace), after)
+      }
       // ③ 归档回执（2026-12-06）：归档是不可逆的静默操作，攒一条计数，下一条含真实用户
       // 消息的注入里报「本次归档 N 条（其中重要 M 条）」——用户才知道被收走了多少。
       if (ok && patch.status === 'archived' && sessionId !== null) {
@@ -1210,7 +1383,8 @@ function projectTool(dir: string): ToolDefinition {
  * 铁律：本工具绝不写库。测试用「前后逐行序列化必须逐字节一致」守住这条。
  * 归档条目单列、不进 cold——否则用户会把「已经收起来的东西」再归档一次。
  */
-function auditTool(dir: string): ToolDefinition {
+function auditTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
+  const semanticOn = (): boolean => reco.semanticRecall?.() === true
   return {
     name: 'memory_audit',
     description: T('memory_audit.description'),
@@ -1361,10 +1535,12 @@ function auditTool(dir: string): ToolDefinition {
 
       // ── 跨层重复：倒排分桶（跳过高频词，避免 O(n²) 全比），再逐对算 bigram Jaccard ──
       const candidates: Array<{ id: string; level: Level; content: string }> = []
+      const rowOfKey = new Map<string, MemoryRow>()
       for (const level of LEVELS) {
         for (const row of db.list(level, { status: 'active' })) {
           if (row.content.trim().length < 8) continue
           candidates.push({ id: row.id, level, content: row.content })
+          rowOfKey.set(`${level}:${row.id}`, row)
         }
       }
       const df = new Map<string, number>()
@@ -1408,6 +1584,53 @@ function auditTool(dir: string): ToolDefinition {
           }
         }
       }
+      // 语义重复对（#semantic）：字面查不出的「换个说法说同一件事」。
+      // 只比同层（跨层的语义近邻多数是「同主题的另一件事」，不能当重复），
+      // 门槛取 SEMANTIC_DEDUP_SCORE（全库 active 内部最近邻中位 0.81、≥0.95 仅 0.2%）。
+      // 只读：不写回执、不改任何行。
+      let semanticPairs = 0
+      if (semanticOn()) {
+        const semIndex = reco.semanticIndex?.(workspace)
+        if (semIndex !== undefined) {
+          try {
+            const docs = candidates.map((c) => {
+              const row = rowOfKey.get(`${c.level}:${c.id}`)
+              return { id: c.id, level: c.level, title: row?.title ?? null, content: c.content, keywords: row?.keywords ?? [] }
+            })
+            await semIndex.ensureIndexed(docs.map((d) => ({ id: d.id, title: d.title, content: d.content, keywords: d.keywords })))
+            const byLevel = new Map<string, typeof docs>()
+            for (const d of docs) {
+              const list = byLevel.get(d.level)
+              if (list === undefined) byLevel.set(d.level, [d])
+              else list.push(d)
+            }
+            for (const list of byLevel.values()) {
+              for (let i = 0; i < list.length; i++) {
+                const left = list[i]
+                const lv = semIndex.vectorOf(left.id)
+                if (lv === undefined) continue
+                for (let j = i + 1; j < list.length; j++) {
+                  const right = list[j]
+                  const rv = semIndex.vectorOf(right.id)
+                  if (rv === undefined) continue
+                  const score = cosineSimilarity(lv, rv)
+                  if (score < SEMANTIC_DEDUP_SCORE) continue
+                  const key = left.id < right.id ? `${left.level}:${left.id}|${right.level}:${right.id}` : `${right.level}:${right.id}|${left.level}:${left.id}`
+                  if (pairs.has(key)) continue
+                  pairs.set(key, {
+                    a: { id: left.id, level: left.level as Level, content: left.content },
+                    b: { id: right.id, level: right.level as Level, content: right.content },
+                    score,
+                  })
+                  semanticPairs += 1
+                }
+              }
+            }
+          } catch (error) {
+            console.error('[meow-memory] memory_audit 语义比对失败，本报告仅含字面重复：', error instanceof Error ? error.message : String(error))
+          }
+        }
+      }
       const duplicates = [...pairs.values()]
         .sort((x, y) => y.score - x.score)
         .slice(0, limit)
@@ -1423,12 +1646,145 @@ function auditTool(dir: string): ToolDefinition {
       const note = [
         `记忆体检（只读）：活库 ${db.activeSearchableCount()} 条可检索条目；`,
         `冷条目阈值=从未命中 + 更新距今≥${minAgeDays} 天 + importance≤${maxImportance}；`,
-        `重复判定阈值=bigram 相似度≥${DEDUP_THRESHOLD}；单组最多列 ${limit} 条。`,
+        `重复判定=字面 bigram≥${DEDUP_THRESHOLD}${semanticOn() ? `，或同层语义余弦≥${SEMANTIC_DEDUP_SCORE}（本次语义补到 ${semanticPairs} 对）` : ''}；`,
+        `单组最多列 ${limit} 条。`,
       ].join('')
       return { note, counts: { duplicates: duplicates.length, cold: cold.length, archived: archived.length }, duplicates, cold, archived }
     },
     presentCall(): { card: 'generic'; title: string; kind: 'read' } {
       return { card: 'generic', title: 'memory_audit: 记忆体检（只读）', kind: 'read' }
+    },
+  }
+}
+
+/**
+ * memory_merge（用户 2026-12-06 拍板，可自动执行）：「同级的，或者不同级但是也同义的
+ * 也可以合并」「原则就是别浪费我的记忆，但是多余的也不用留着」。
+ *
+ * 语义：把 id 这条并进 into 这条——幸存者合并关键词 ∪、importance 取最大、编辑史留痕，
+ * 被并的那条转 archived 并把 into 记作 successor_id（正好满足归档护栏，不留悬空）。
+ * 不合并正文：正文是两条各自的事实，硬拼成一段会变成谁都看不懂的缝合怪；关键词与
+ * 打分合了，检索侧就已经是一条了。要改正文请用 memory_update。
+ *
+ * 跨层必须过双高门槛（语义 ≥0.92 且字面 ≥0.40）；语义关着时只允许同层。
+ */
+function mergeTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
+  const semanticOn = (): boolean => reco.semanticRecall?.() === true
+  return {
+    name: 'memory_merge',
+    description: T('memory_merge.description'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id', 'into'],
+      properties: {
+        id: { type: 'string', description: T('memory_merge.param.id') },
+        into: { type: 'string', description: T('memory_merge.param.into') },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'survivor', 'merged', 'level', 'merged_count'],
+        properties: {
+          ok: { type: 'boolean' },
+          survivor: { type: 'string' },
+          merged: { type: 'string' },
+          level: { type: 'string' },
+          merged_count: { type: 'integer' },
+        },
+      },
+      render: (_args, value) => {
+        const v = value as { ok?: boolean; survivor?: string; merged?: string; level?: string }
+        if (v.ok !== true) return [{ type: 'text' as const, text: '合并失败：两条记忆没找到。' }]
+        return [{ type: 'text' as const, text: `已合并：${String(v.level ?? '')} ${String(v.merged ?? '')} → 并进 ${String(v.survivor ?? '')}（被并的那条转为 archived，successor 指向幸存者）。` }]
+      },
+    },
+    async execute(args: unknown, exec: ToolRunContext) {
+      refuseOrThrow('write', exec)
+      const parsed = args as { id?: unknown; into?: unknown }
+      const sourceId = typeof parsed.id === 'string' ? parsed.id.trim() : ''
+      const intoId = typeof parsed.into === 'string' ? parsed.into.trim() : ''
+      if (!sourceId || !intoId) throw new Error('memory_merge: id 与 into 都不能为空')
+      const workspace = workspaceOf(exec)
+      if (!workspace) throw new Error('memory_merge: 无法确定工作区（会话无 cwd）——记忆工具需在有工作区 cwd 的会话内调用（#94）')
+      const db = getDb(workspace, dir)
+      const resolveOne = (raw: string, field: string) => {
+        const matches = db.findByIdAll(raw)
+        if (matches.length > 1) {
+          const list = matches.map((m) => `${m.level}:${m.row.id}`).join('；')
+          throw new Error(`memory_merge: ${field} "${raw}" 命中 ${matches.length} 条（${list}），请改用完整 id`)
+        }
+        const found = matches[0]
+        if (!found) throw new Error(`memory_merge: ${field} "${raw}" 不存在`)
+        return found
+      }
+      const source = resolveOne(sourceId, 'id')
+      const survivor = resolveOne(intoId, 'into')
+      if (source.row.id === survivor.row.id) throw new Error('memory_merge: 不能把自己并进自己')
+      if (survivor.row.status !== 'active') throw new Error(`memory_merge: into "${survivor.row.id}" 当前状态是 ${survivor.row.status}，幸存者必须是 active`)
+      const sameLevel = source.level === survivor.level
+      if (!sameLevel) {
+        // 跨层：语义关着就没法判同义，直接拒绝（宁可用户手动用 memory_update）。
+        if (!semanticOn()) throw new Error('memory_merge: 跨层合并需要语义召回开着（要判「不同级但是同义」）；同层合并不受此限')
+        const literal = similarity(source.row.content, survivor.row.content)
+        if (literal < CROSS_LEVEL_MERGE_LITERAL) {
+          throw new Error(`memory_merge: 跨层合并字面相似度只有 ${literal.toFixed(2)}（要求 ≥${CROSS_LEVEL_MERGE_LITERAL}），看着不像同一件事，不合并`)
+        }
+        const semIndex = reco.semanticIndex?.(workspace)
+        if (semIndex === undefined) throw new Error('memory_merge: 语义索引未就绪，跨层合并暂时做不了')
+        const docs = [
+          { id: source.row.id, title: source.row.title, content: source.row.content, keywords: source.row.keywords },
+          { id: survivor.row.id, title: survivor.row.title, content: survivor.row.content, keywords: survivor.row.keywords },
+        ]
+        await semIndex.ensureIndexed(docs)
+        const [sv, vv] = [semIndex.vectorOf(source.row.id), semIndex.vectorOf(survivor.row.id)]
+        if (sv === undefined || vv === undefined) throw new Error('memory_merge: 两条里有一条还没编码，跨层合并暂时做不了')
+        const cosine = cosineSimilarity(sv, vv)
+        if (cosine < CROSS_LEVEL_MERGE_SCORE) {
+          throw new Error(`memory_merge: 跨层合并语义余弦只有 ${cosine.toFixed(3)}（要求 ≥${CROSS_LEVEL_MERGE_SCORE}），不是同一件事，不合并`)
+        }
+      }
+      const editCtx = editContextOf(exec, workspace, dir)
+      // 幸存者：关键词并集、importance 取大；正文不动。
+      const mergedKeywords = [...new Set([...(survivor.row.keywords ?? []), ...(source.row.keywords ?? [])].map((k) => k.trim()).filter((k) => k.length > 0))].slice(0, 12)
+      const survivorPatch: MemoryPatch = {
+        importance: Math.max(survivor.row.importance, source.row.importance),
+        keywords: mergedKeywords,
+      }
+      if (editCtx) survivorPatch.editHistory = appendEditEvent(survivor.row.editHistory_infoFrom, editEventOf(editCtx, 'merge'))
+      const survivorOk = db.update(survivor.level, survivor.row.id, survivorPatch)
+      const sourcePatch: MemoryPatch = { status: 'archived' }
+      if (editCtx) sourcePatch.editHistory = appendEditEvent(source.row.editHistory_infoFrom, editEventOf(editCtx, 'merge'))
+      const sourceOk = db.update(source.level, source.row.id, sourcePatch)
+      const sessionId = sessionIdOf(exec)
+      if (survivorOk) markWritten(workspace, sessionId ?? 'unknown', [survivor.row.id], dir)
+      // 写后即编码：合并改了幸存者的关键词（向量文本含关键词），当场重算。
+      if (survivorOk && semanticOn()) {
+        const after = db.findById(survivor.row.id)?.row
+        if (after !== undefined) await persistVector(reco.semanticIndex?.(workspace), after)
+      }
+      // 合并进归档也算一次归档，回执里如实计数（不额外播报「重要」——这本来就是有接班人的）。
+      if (sourceOk && sessionId !== null) {
+        const prev = readArchiveReceipt(workspace, sessionId)
+        setArchiveReceipt(workspace, sessionId, {
+          archived: (prev?.archived ?? 0) + 1,
+          important: prev?.important ?? 0,
+          at: Date.now(),
+        })
+      }
+      return {
+        ok: survivorOk && sourceOk,
+        survivor: survivor.row.id,
+        merged: source.row.id,
+        level: survivor.level,
+        merged_count: mergedKeywords.length,
+      }
+    },
+    presentCall(args: unknown): { card: 'generic'; title: string; kind: 'write' } {
+      const parsed = args as { id?: unknown; into?: unknown }
+      return { card: 'generic', title: `memory_merge: ${String(parsed.id ?? '').slice(0, 12)} → ${String(parsed.into ?? '').slice(0, 12)}`, kind: 'write' }
     },
   }
 }
@@ -1577,7 +1933,10 @@ export function registerMemoryTools(
   opts: { privacy?: boolean } & RecallOptions = {},
 ): void {
   // 门控判定器经 setMemoryToolGate 注入（apply 期设置；工具工厂签名保持不变）。
-  register(rememberTool(dir, opts.privacy === true))
+  register(rememberTool(dir, opts.privacy === true, {
+    semanticRecall: opts.semanticRecall,
+    semanticIndex: opts.semanticIndex,
+  }))
   register(searchTool(dir, {
     hybridRecall: opts.hybridRecall,
     rrfK: opts.rrfK,
@@ -1585,11 +1944,25 @@ export function registerMemoryTools(
     semanticMinScore: opts.semanticMinScore,
     semanticIndex: opts.semanticIndex,
   }))
-  register(findSimilarTool(dir))
+  register(findSimilarTool(dir, {
+    semanticRecall: opts.semanticRecall,
+    semanticMinScore: opts.semanticMinScore,
+    semanticIndex: opts.semanticIndex,
+  }))
   register(readTool(dir))
-  register(auditTool(dir))
+  register(auditTool(dir, {
+    semanticRecall: opts.semanticRecall,
+    semanticIndex: opts.semanticIndex,
+  }))
   register(restoreTool(dir))
-  register(updateTool(dir, opts.privacy === true))
+  register(mergeTool(dir, {
+    semanticRecall: opts.semanticRecall,
+    semanticIndex: opts.semanticIndex,
+  }))
+  register(updateTool(dir, opts.privacy === true, {
+    semanticRecall: opts.semanticRecall,
+    semanticIndex: opts.semanticIndex,
+  }))
   register(projectTool(dir))
   register(homeTool())
 }

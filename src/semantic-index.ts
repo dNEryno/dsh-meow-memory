@@ -155,12 +155,16 @@ class EmbedChild {
 export interface SemanticIndex {
   /** 查询向量：模型没就绪/编码失败返回 undefined（调用方退化为纯词法）。 */
   embedQuery(query: string): Promise<Float32Array | undefined>
+  /** 文档向量：不加查询指令前缀（「这条记忆像哪条」是同向比较，不是检索查询）。 */
+  embedRaw(text: string): Promise<Float32Array | undefined>
   /** 增量补编码：把 docs 里还没有向量（或文本已变）的条目编码入库。 */
   ensureIndexed(docs: SemanticDoc[], budgetMs?: number): Promise<{ encoded: number; pending: number }>
   /** 用查询向量对已入库条目打分，返回按分数降序的前 limit 条。 */
   search(queryVector: Float32Array, ids: Iterable<string>, limit: number): SemanticRank[]
   /** 已入库条目数（诊断用）。 */
   size(): number
+  /** 取已入库向量（体检时按对比较余弦用；未入库返回 undefined）。 */
+  vectorOf(id: string): Float32Array | undefined
   /** 关掉子进程（插件卸载时）。 */
   dispose(): void
   readonly model: string
@@ -210,6 +214,12 @@ export function createSemanticIndex(store: VectorStore, opts: SemanticIndexOptio
       const out = await embed([text])
       return out?.[0]
     },
+    async embedRaw(text: string): Promise<Float32Array | undefined> {
+      const trimmed = text.trim()
+      if (trimmed.length === 0) return undefined
+      const out = await embed([trimmed])
+      return out?.[0]
+    },
     async ensureIndexed(docs: SemanticDoc[], budgetMs = DEFAULT_BUDGET_MS) {
       if (docs.length === 0) return { encoded: 0, pending: 0 }
       loadVectors()
@@ -251,6 +261,9 @@ export function createSemanticIndex(store: VectorStore, opts: SemanticIndexOptio
     },
     size() {
       return loadVectors().size
+    },
+    vectorOf(id: string): Float32Array | undefined {
+      return loadVectors().get(id)
     },
     dispose() {
       child.close()

@@ -1,5 +1,13 @@
 # Changelog
 
+## fork 分支：写后即编码（新记忆不再等下一次检索才进向量表）
+
+- **问题**：语义召回上线后，写入侧只把「已有条目」编码入库用于判重，**新内容自己算出来的向量当场就丢了**——`rememberTool` 的语义段只调 `embedRaw` 比对、没有 `store.put`。结果是刚记住的事，这一轮换个说法还搜不到；得等下一次 `memory_search` / `memory_find_similar` / `memory_audit` / `memory_merge` 的 `ensureIndexed(docs)` 才补上。命中注入虽每轮都跑语义路，但只编码候选池里的 fact/lesson/rules/topic，且排除本会话自己建的——project 层新条目更晚。实测活库 2112 条 active 里有 4 条（正是刚写入的那批）没有向量。
+- **修法**：新增 `persistVector(index, row)`（`src/tools.ts`），落库那一刻就把这一条编码进 `mem_vectors`，失败只 `console.error` 不阻塞写入。接在四处：`memory_remember` 新建（`db.insert` 之后）、`memory_remember` 合并（`db.update` 之后，合并会改正文与关键词）、`memory_update`（仅当 `patch.content` 或 `patch.keywords` 变了——只改 importance/status 这类不进向量的字段不重算，省一次子进程往返）、`memory_merge`（幸存者关键词变了）。
+- **预算**：`PERSIST_BUDGET_MS = 5000`（只编一条，正常几十毫秒；给 5 秒是给首次冷启动留余量）。`ensureIndexed` 到点即返回 `pending`，不会卡住写入。
+- **关闭时**：`semanticRecall` 关着完全不碰索引，不简历、不拉子进程。
+- **校验**：`node test.mjs` **844 passed / 0 failed**（839 基线 + 5 新断言：新建即编码、改写即重编码、只改元数据不重编码、语义关着不触发、编码失败不阻塞写入）；`node tests/build-host-peers.mjs` PASS；`node scripts/check-lang.mjs` en / pt-br 全键对齐。装机后实测：新写一条 → `mem_vectors` 立即出现该 id（512 维，`text_hash` 91f3e80a…），`memory_search` 该条 `semantic=0.819`；随后 `memory_audit` 把剩余 3 条历史遗留补编码，active 未编码从 4 → **0**。
+
 ## fork 分支：命中链路三件套（注入字数预算 / 琐碎消息跳过 / 短追问改写）
 
 - **`hitMaxChars`（默认 1200，0=不限）**：命中注入块整块正文字符预算。此前 `buildHitInjection` 完全没有长度上限，`hitTopK=2` 时理论上一轮能塞进 2600 字（库内 lesson 平均 266 字、最长 1300+），而且每条消息都付一次。现在超预算的条目按余量截断，并在正文末尾留 `…（已截断，完整内容用 memory_read 读 <id>）`——记忆不丢，只是不在这一轮全量展开。被预算挤掉的条目**不标已见、不计 hit_count**，下一轮还能命中（否则它们会在本会话里永久沉默）。

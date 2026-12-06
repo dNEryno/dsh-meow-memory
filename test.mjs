@@ -239,7 +239,7 @@ check('update by prefix', db.update('topic', topicId.slice(0, 8), { status: 'act
   mod.registerMemoryTools((t) => without.push(t), '.dsh-meow')
   const rememberOff = without.find((t) => t.name === 'memory_remember')
   check('privacy: off（默认）→ 描述不含红线句', !String(rememberOff?.description ?? '').includes('隐私红线'))
-  check('privacy: off → 工具注册数不变（opts 兼容旧两参调用）', without.length === 9)
+  check('privacy: off → 工具注册数不变（opts 兼容旧两参调用）', without.length === 10)
 }
 
 // ── dream v2 数据层：时间前缀 id / 新列 / status 检索语义 / windows ────────
@@ -1428,7 +1428,7 @@ function makeCtx(subagents) {
 
 const { ctx, tools, handlers } = makeCtx()
 await applyGateOff(ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
-check('ten tools registered', tools.length === 10 && ['memory_remember', 'memory_search', 'memory_find_similar', 'memory_read', 'memory_audit', 'memory_restore', 'memory_update', 'memory_dream', 'memory_project', 'memory_home']
+check('eleven tools registered', tools.length === 11 && ['memory_remember', 'memory_search', 'memory_find_similar', 'memory_read', 'memory_audit', 'memory_restore', 'memory_merge', 'memory_update', 'memory_dream', 'memory_project', 'memory_home']
   .every((name) => tools.some((t) => t.name === name)), `got ${tools.map((t) => t.name).join(',')}`)
 
 // memory_home 工具：查询 / 非法 target 防误切 / 合法切换（走 switchHomeDir 真链路）
@@ -3191,7 +3191,7 @@ setPromptLang('zh')
 // ③ 未被 user 层覆盖的字段仍按 patch 层跑（user 层是字段级覆盖、不是整层替换）
 const sc3 = makeSettingsCtx({ promptLang: 'zh' })
 await applyGateOff(sc3.ctx, { enabled: true, projectDir: '.dsh-meow', hitTopK: 9 })
-check('issue#21 未被 user 层覆盖的字段仍走 patch（工具照常注册）', sc3.tools.length === 10, `got ${sc3.tools.length}`)
+check('issue#21 未被 user 层覆盖的字段仍走 patch（工具照常注册）', sc3.tools.length === 11, `got ${sc3.tools.length}`)
 
 // ── 0.1.7 宿主盲区补丁：describe 值冻结修正 + homeDirPresets 注入 + write 热切换 ──
 // 0.1.7 的 SettingsForms.write 只落盘从不重载 entry：describe 的 value 冻结在启动值、
@@ -3817,7 +3817,7 @@ rmSync(wsNoDb, { recursive: true, force: true })
   const modA = await import('./lib/index.js')
   const regA = []
   modA.registerMemoryTools((t) => regA.push(t), '.dsh-meow')
-  check('audit: memory_audit 与 memory_restore 已注册（registerMemoryTools 九个）', regA.length === 9 && ['memory_audit', 'memory_restore'].every((n) => regA.some((t) => t.name === n)), regA.map((t) => t.name).join(','))
+  check('audit: memory_audit 与 memory_restore 已注册（registerMemoryTools 十个）', regA.length === 10 && ['memory_audit', 'memory_restore'].every((n) => regA.some((t) => t.name === n)), regA.map((t) => t.name).join(','))
   const byA = Object.fromEntries(regA.map((t) => [t.name, t]))
   const execA = (sid = 's-audit') => ({ agent: { session: { header: { cwd: wsA, id: sid } } } })
 
@@ -3914,6 +3914,154 @@ rmSync(wsNoDb, { recursive: true, force: true })
   dbG.close()
   closeAllDbs()
   try { rmSync(wsG, { recursive: true, force: true }) } catch {}
+}
+
+// ── 语义深度融合（#semantic）：合并工具 + 命中链路/写入/体检/邻居 接线 ────────
+{
+  const wsM = mkdtempSync(join(tmpdir(), 'mm-merge-'))
+  const dbM = new MemoryDb(memoryDbPath(wsM))
+  const modM = await import('./lib/index.js')
+  const regM = []
+  modM.registerMemoryTools((t) => regM.push(t), '.dsh-meow')
+  const byM = Object.fromEntries(regM.map((t) => [t.name, t]))
+  // editHistory 需要可读事件流（否则 editContextOf 返 null，痕迹天然为空）
+  const eventsM = [{ type: 'turn/start' }, { type: 'user/message', data: { content: [{ type: 'text', text: '把这两条同义的合并一下' }] } }]
+  const execM = (sid = 's-merge') => ({ agent: { session: { header: { cwd: wsM, id: sid }, events: eventsM } } })
+
+  check('semantic: memory_merge 已注册', typeof byM.memory_merge?.execute === 'function', regM.map((t) => t.name).join(','))
+
+  // 同层合并：关键词并集 + importance 取大 + 被并那条 archived（不留悬空）
+  const keep = dbM.insert({ level: 'lesson', content: 'pnpm add 在 DSH profile 目录会抹掉 package.json', project: 'dsh', importance: 2, keywords: ['pnpm', 'package.json'] })
+  const drop = dbM.insert({ level: 'lesson', content: '在 profile 目录里 pnpm add 之后 package.json 被清空了', project: 'dsh', importance: 3, keywords: ['pnpm add', '抹掉'] })
+  const sameLevel = await byM.memory_merge.execute({ id: drop.id, into: keep.id }, execM())
+  check('merge: 同层合并成功', sameLevel?.ok === true && sameLevel?.survivor === keep.id && sameLevel?.merged === drop.id, JSON.stringify(sameLevel))
+  const keepAfter = dbM.findById(keep.id)?.row
+  const dropAfter = dbM.findById(drop.id)?.row
+  check('merge: 被并的那条转 archived', dropAfter?.status === 'archived', String(dropAfter?.status))
+  check('merge: 幸存者关键词取并集', keepAfter !== undefined && ['pnpm', 'package.json', 'pnpm add', '抹掉'].every((k) => keepAfter.keywords.includes(k)), JSON.stringify(keepAfter?.keywords))
+  check('merge: 幸存者 importance 取最大', keepAfter?.importance === 3, String(keepAfter?.importance))
+  check('merge: 合并留编辑史痕迹', String(dropAfter?.editHistory_infoFrom ?? '').includes('merge') || String(keepAfter?.editHistory_infoFrom ?? '').includes('merge'), `${String(keepAfter?.editHistory_infoFrom ?? '')} | ${String(dropAfter?.editHistory_infoFrom ?? '')}`)
+  check('merge: 正文不被拼接', keepAfter?.content === 'pnpm add 在 DSH profile 目录会抹掉 package.json', String(keepAfter?.content))
+
+  // 拒绝路径：自己并自己 / into 不是 active
+  const selfMerge = await byM.memory_merge.execute({ id: keep.id, into: keep.id }, execM()).then(() => null, (e) => e)
+  check('merge: 自己并自己直接拒绝', selfMerge !== null && String(selfMerge.message).includes('自己'), String(selfMerge?.message ?? '').slice(0, 60))
+  const deadInto = await byM.memory_merge.execute({ id: keep.id, into: drop.id }, execM()).then(() => null, (e) => e)
+  check('merge: into 不是 active 时拒绝', deadInto !== null && String(deadInto.message).includes('active'), String(deadInto?.message ?? '').slice(0, 60))
+
+  // 跨层：语义关着不许合（判不了「同义」）
+  const crossA = dbM.insert({ level: 'fact', content: 'memory_audit 报告里 cold 是冷条目区块', project: 'dsh', importance: 2, keywords: ['audit'] })
+  const crossB = dbM.insert({ level: 'lesson', content: '体检报告有三块：重复、冷条目、归档', project: 'dsh', importance: 2, keywords: ['audit'] })
+  const crossOff = await byM.memory_merge.execute({ id: crossB.id, into: crossA.id }, execM()).then(() => null, (e) => e)
+  check('merge: 跨层需要语义开着（关着直接拒绝）', crossOff !== null && String(crossOff.message).includes('跨层'), String(crossOff?.message ?? '').slice(0, 80))
+
+  // 语义孤条护栏：没有邻居的独条不许归档（这里用假索引把最近邻压到门槛以下）
+  const lonely = dbM.insert({ level: 'fact', content: 'i5-13600K 这颗 CPU 是 14 核 20 线程', project: 'dsh', importance: 2, keywords: ['CPU'] })
+  const fakeIndex = {
+    ensureIndexed: async () => ({ encoded: 0, pending: 0 }),
+    embedRaw: async () => Float32Array.from([1, 0]),
+    search: () => [{ id: 'x', score: 0.31 }],
+    vectorOf: () => undefined,
+  }
+  const regL = []
+  modM.registerMemoryTools((t) => regL.push(t), '.dsh-meow', {
+    semanticRecall: () => true,
+    semanticIndex: () => fakeIndex,
+  })
+  const byL = Object.fromEntries(regL.map((t) => [t.name, t]))
+  const lonelyArch = await byL.memory_update.execute({ id: lonely.id, status: 'archived' }, execM('s-lonely')).then(() => null, (e) => e)
+  check('guard: 无同主题邻居的独条不许归档', lonelyArch !== null && String(lonelyArch.message).includes('没有同主题邻居'), String(lonelyArch?.message ?? '').slice(0, 80))
+  check('guard: 被语义护栏拒绝时仍是 active', dbM.findById(lonely.id)?.row.status === 'active')
+  const withNeighbor = {
+    ...fakeIndex,
+    search: () => [{ id: 'y', score: 0.91 }],
+  }
+  const regN = []
+  modM.registerMemoryTools((t) => regN.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => withNeighbor })
+  const byN = Object.fromEntries(regN.map((t) => [t.name, t]))
+  const okNeighbor = await byN.memory_update.execute({ id: lonely.id, status: 'archived' }, execM('s-neighbor')).then(() => null, (e) => e)
+  check('guard: 有语义邻居时低分条目仍可归档', okNeighbor === null, String(okNeighbor?.message ?? '').slice(0, 80))
+
+  // ── find_similar 接语义：换个说法也能被列为「相似条目」，且语义分进 render ──
+  const simTarget = dbM.insert({ level: 'lesson', content: 'pnpm add 之后 package.json 被抹掉了', project: 'dsh', importance: 2, keywords: ['pnpm'] })
+  const lexNear = dbM.insert({ level: 'lesson', content: 'pnpm install 也会抹掉 package.json', project: 'dsh', importance: 2, keywords: ['pnpm'] })
+  const semNear = dbM.insert({ level: 'lesson', content: '包管理器把清单文件清空过一次', project: 'dsh', importance: 2, keywords: ['清单'] })
+  const simIndex = {
+    ensureIndexed: async () => ({ encoded: 0, pending: 0 }),
+    embedRaw: async () => Float32Array.from([1, 0]),
+    search: () => [
+      { id: semNear.id, score: 0.93 },
+      { id: lexNear.id, score: 0.52 },
+    ],
+    vectorOf: () => undefined,
+  }
+  const regS = []
+  modM.registerMemoryTools((t) => regS.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => simIndex })
+  const byS = Object.fromEntries(regS.map((t) => [t.name, t]))
+  const simRes = await byS.memory_find_similar.execute({ id: simTarget.id, k: 3 }, execM('s-sim'))
+  check('find_similar: 语义开启时补进词法 top-k 之外的近义条目', Array.isArray(simRes.hits) && simRes.hits.some((h) => h.id === semNear.id), JSON.stringify(simRes.hits?.map((h) => h.id)))
+  check('find_similar: 命中带 semantic 分', simRes.hits.some((h) => typeof h.semantic === 'number' && h.semantic > 0.9), JSON.stringify(simRes.hits?.map((h) => h.semantic)))
+  const simRender = byS.memory_find_similar.output.render({ id: simTarget.id }, simRes).map((r) => r.text).join('\n')
+  check('find_similar: semantic 进 render（模型看得见）', /semantic=0\.9\d/.test(simRender), simRender)
+  const regOff = []
+  modM.registerMemoryTools((t) => regOff.push(t), '.dsh-meow')
+  const byOff = Object.fromEntries(regOff.map((t) => [t.name, t]))
+  const simOff = await byOff.memory_find_similar.execute({ id: simTarget.id, k: 3 }, execM('s-sim-off'))
+  check('find_similar: 语义关着时不产出 semantic 字段', simOff.hits.every((h) => h.semantic === undefined), JSON.stringify(simOff.hits?.map((h) => h.semantic)))
+
+  dbM.close()
+  closeAllDbs()
+  try { rmSync(wsM, { recursive: true, force: true }) } catch {}
+}
+
+// ── 写后即编码（#semantic）：新写/改写的内容当场进向量表，不等下一次检索补 ─────
+{
+  const wsP = mkdtempSync(join(tmpdir(), 'mm-persist-'))
+  const dbP = new MemoryDb(memoryDbPath(wsP))
+  const modP = await import('./lib/index.js')
+  const calls = []
+  const recordIndex = {
+    ensureIndexed: async (docs) => { calls.push(docs.map((d) => d.id)); return { encoded: docs.length, pending: 0 } },
+    embedRaw: async () => Float32Array.from([1, 0]),
+    search: () => [],
+    vectorOf: () => undefined,
+  }
+  const regP = []
+  modP.registerMemoryTools((t) => regP.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => recordIndex })
+  const byP = Object.fromEntries(regP.map((t) => [t.name, t]))
+  const execP = (sid = 's-persist') => ({ agent: { session: { header: { cwd: wsP, id: sid } } } })
+
+  const wrote = await byP.memory_remember.execute({ level: 'fact', content: '写后即编码：这条应当立刻有向量', project: 'dsh', importance: 2 }, execP())
+  const wroteId = String(wrote.id)
+  check('persist: 新建记忆后立刻把它编码入库', calls.some((ids) => ids.includes(wroteId)), JSON.stringify(calls))
+
+  calls.length = 0
+  await byP.memory_update.execute({ id: wroteId, content: '写后即编码：内容改过之后要重新编码' }, execP())
+  check('persist: 内容改写后重新编码', calls.some((ids) => ids.includes(wroteId)), JSON.stringify(calls))
+
+  calls.length = 0
+  await byP.memory_update.execute({ id: wroteId, importance: 3 }, execP())
+  check('persist: 只改元数据不重复编码', calls.every((ids) => !ids.includes(wroteId)), JSON.stringify(calls))
+
+  // 语义关着时完全不碰索引（不能凭空拉起子进程）
+  const regQ = []
+  modP.registerMemoryTools((t) => regQ.push(t), '.dsh-meow')
+  const byQ = Object.fromEntries(regQ.map((t) => [t.name, t]))
+  calls.length = 0
+  await byQ.memory_remember.execute({ level: 'fact', content: '语义关着时不该触发编码', project: 'dsh', importance: 2 }, execP('s-off'))
+  check('persist: 语义关着时不触发编码', calls.length === 0, JSON.stringify(calls))
+
+  // 编码失败只打日志，记忆照样写进去
+  const brokenIndex = { ensureIndexed: async () => { throw new Error('boom') }, embedRaw: async () => undefined, search: () => [], vectorOf: () => undefined }
+  const regR = []
+  modP.registerMemoryTools((t) => regR.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => brokenIndex })
+  const byR = Object.fromEntries(regR.map((t) => [t.name, t]))
+  const survived = await byR.memory_remember.execute({ level: 'fact', content: '编码炸了也要把记忆写进去', project: 'dsh', importance: 2 }, execP('s-broken')).then((v) => v, () => null)
+  check('persist: 编码失败不阻塞写入', survived !== null && survived.ok === true, JSON.stringify(survived))
+
+  dbP.close()
+  closeAllDbs()
+  try { rmSync(wsP, { recursive: true, force: true }) } catch {}
 }
 
 // 信任门隔离收尾（#64）：env 装回、临时 home 清掉。

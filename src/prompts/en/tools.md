@@ -41,6 +41,7 @@
 - memory_find_similar.param.k: Number of results.
 - memory_find_similar.param.content_max: Truncate each entry's content to this length, 0=full text.
 - memory_find_similar.out.hits.similarity: Cosine similarity 0-1; higher is closer.
+- memory_find_similar.out.hits.semantic: Semantic similarity 0-1 (only present when semantic recall is enabled). Literal cosine cannot see "same meaning, different words"; this column covers exactly that case.
 
 ### memory_read
 
@@ -88,6 +89,15 @@
 - memory_restore.description: Bring an archived or stale memory back to active so it participates in retrieval and injection again. Use it for an accidental archive, or for an old memory that turned out to matter. Archived entries are never revived automatically (dream rounds only touch active rows), so this is the only manual recovery path.
 - memory_restore.param.id: Memory id (from a memory_audit report or from memory_search with status="archived"; an ambiguous short id fails and asks for the full id).
 - memory_restore.out.changed: Whether the status actually changed (false and idempotent when the row was already active).
+
+### memory_merge
+
+- memory_merge.description: Fold two duplicate or synonymous memories into one: entry id is merged into entry into, id becomes archived with into recorded as its successor — so the archive is never dangling. Same-level merges are always allowed; cross-level (different level) requires semantic recall to be on and both semantic cosine >=0.92 and literal similarity >=0.40, otherwise it refuses. Content is not concatenated (stitching two separate facts into one paragraph produces something nobody can read); only keywords are unioned and importance takes the maximum. To change content, use memory_update.
+- memory_merge.param.id: The memory id to be absorbed (becomes archived).
+- memory_merge.param.into: The surviving memory id (must be active).
+- memory_merge.out.survivor: Full id of the survivor.
+- memory_merge.out.merged: Full id of the absorbed entry.
+- memory_merge.out.merged_count: Number of keywords on the survivor after merging.
 
 ### privacy
 

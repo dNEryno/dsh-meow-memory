@@ -13,6 +13,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Doc } from './bm25.js'
 import { keywordHitScore, search, tokenize } from './bm25.js'
+import { fuseRankings, type SemanticRank } from './semantic.js'
 import { isGlobalProject, isGlobalScope, memoryDbPath, projectCovers, projectLabel, projectList, relativeTime, PROJECT_SUBCATEGORIES, type MemoryDb, type MemoryRow, type ProjectSubcategory } from './db.js'
 import { fillTemplate, keyedValue } from './prompt-loader.js'
 
@@ -37,6 +38,15 @@ export interface InjectOptions {
   skipTrivial?: boolean
   /** 短追问查询改写（默认 false，调用方按配置传）。 */
   queryRewrite?: boolean
+  /** 语义路（#semantic）：调用方先用 buildHitSemanticRanks 算好向量名次再传进来——
+   *  本函数是同步的，向量必须先在 pre-step 的异步阶段备好。空/undefined = 纯词法。
+   *  这是「意思一样、用词不同也能命中」真正落到每轮注入的地方：插件原本只有
+   *  memory_search 接了语义，命中链路一直只看关键词，等于白加。 */
+  semanticRanks?: SemanticRank[]
+  /** 语义融合的 RRF 常数（与 memory_search 同口径）。 */
+  rrfK?: number
+  /** 语义路绝对门槛（相对门槛在 fuseRankings 内按最高分再收一次）。 */
+  semanticMinScore?: number
 }
 
 const DEFAULT_OPTS: InjectOptions = { hitTopK: 2, titleMax: 40, profileMax: 0, hitMaxChars: 1200 }
@@ -659,17 +669,18 @@ export function buildReinjection(
  *  不检索本 session 建立的记忆（它们就在上下文里，AI 最清楚，无需命中）。
  *  命中打分基于条目关键词（keywords，+title）而非全文——全文匹配噪音大
  *  （常见 bigram 如"的时"每条消息都有，长条目一碰词就整条注入）。 */
-function hitQuery(
+/** 命中链路的候选池（语义路要用同一份：先取候选 → 编码/算向量 → 再打分融合）。
+ *  过滤条件与 hitQuery 完全一致，两处必须同源，否则语义路会把本轮不该出现的记忆
+ *  （别的项目、本会话已见、本会话建立的）带进注入。 */
+export function hitCandidates(
   db: MemoryDb,
   workspace: string,
   sessionId: string,
-  userText: string,
-  o: InjectOptions,
-  dir: string,
-): Array<{ id: string; level: string; content: string; updated_at: number | null }> {
+  dir = '.dsh-meow',
+): MemoryRow[] {
   const seenState = readSeenFile(workspace, sessionId, dir)
   const currentProject = seenState.currentProject
-  const hitRows = [
+  return [
     ...db.list('fact', { status: 'active' }),
     ...db.list('lesson', { status: 'active' }),
     ...db.list('rules', { status: 'active' }),
@@ -679,15 +690,36 @@ function hitQuery(
     && r.source_session !== sessionId // 本 session 建立的记忆在上下文里，不命中
     && !seenState.injected.includes(r.id), // 已注入先排除再截断（#67）：先 hitTopK 后过滤，
   ) // top-K 被旧命中占满时本轮会颗粒无收，注入数恒低于上限
+}
+
+function hitQuery(
+  db: MemoryDb,
+  workspace: string,
+  sessionId: string,
+  userText: string,
+  o: InjectOptions,
+  dir: string,
+): Array<{ id: string; level: string; content: string; updated_at: number | null }> {
+  const hitRows = hitCandidates(db, workspace, sessionId, dir)
   if (hitRows.length === 0) return []
-  const query = (o.queryRewrite === true ? rewriteShortQuery(userText, o.previousText ?? '') : userText).slice(0, 500)
+  const query = hitSearchQuery(userText, o)
   const docs = toDocs(hitRows).map((d) => ({
     ...d,
     // 匹配面 = 条目关键词（LLM 提取或自动 bigram；无关键词的旧条目回退内容前 100 字）。
     content: d.keywords.length > 0 ? d.keywords.join(' ') : d.content.slice(0, 100),
   }))
   // 命中专用打分：交集×覆盖率×艾宾浩斯(updated_at)×importance×title 加成（艾宾浩斯开着）。
-  const hits = keywordHitScore(query, docs, { k: o.hitTopK, stopwords: o.hitStopwords, hybrid: o.hybridRecall === true })
+  const lexical = keywordHitScore(query, docs, { k: o.hitTopK, stopwords: o.hitStopwords, hybrid: o.hybridRecall === true })
+  // 语义路（#semantic）：向量名次由调用方异步备好（semanticRanks）。为空时逐位等同旧行为。
+  const hits = o.semanticRanks !== undefined && o.semanticRanks.length > 0
+    ? fuseRankings(lexical, o.semanticRanks, {
+        rrfK: o.rrfK,
+        k: o.hitTopK,
+        minSemantic: o.semanticMinScore,
+        // 命中链路候选池沿用 keywords 匹配面，pool 用原始行以便补进词法零命中的条目。
+        pool: hitRows,
+      })
+    : lexical
   const byId = new Map(hitRows.map((r) => [r.id, r]))
   // 展示/注入用原文 content（docs 的 content 只是 keywords 匹配面，不能当正文）。
   // 已注入的进入本函数前就排掉了（#67），这里不再二次过滤。
@@ -696,6 +728,45 @@ function hitQuery(
       const row = byId.get(h.id)
       return { id: h.id, level: h.level, content: row?.content ?? h.content, project: row?.project ?? null, updated_at: row?.updated_at ?? null }
     })
+}
+
+/** 命中链路的语义名次（异步预备）：返回按余弦降序的 [{id, score}]。
+ *  buildHitInjection 是同步函数（大量测试与调用点都按同步用），所以向量必须在
+ *  pre-step 的异步阶段先算好再传进去。任何失败都返回 undefined → 退化为纯词法，
+ *  绝不因为向量出问题让本轮记忆注入整个消失。
+ *  @param index 已就绪的语义索引（调用方按工作区缓存）
+ */
+export async function buildHitSemanticRanks(
+  index: { ensureIndexed: (docs: Array<{ id: string; title: string | null; content: string; keywords: string[] }>, budgetMs?: number) => Promise<{ encoded: number; pending: number }>; embedQuery: (query: string) => Promise<Float32Array | undefined>; search: (vector: Float32Array, ids: Iterable<string>, limit: number) => SemanticRank[] },
+  db: MemoryDb,
+  workspace: string,
+  sessionId: string,
+  userText: string,
+  o: Partial<InjectOptions> = {},
+  dir = '.dsh-meow',
+  budgetMs?: number,
+): Promise<{ ranks: SemanticRank[]; pending: number } | undefined> {
+  try {
+    const rows = hitCandidates(db, workspace, sessionId, dir)
+    if (rows.length === 0) return undefined
+    // 语义文本 = 标题 + 关键词 + 正文（semanticTextOf 同口径），命中链路不降级成
+    // keywords 匹配面——那正是「词不同就搜不到」的病根。
+    const semanticDocs = rows.map((r) => ({ id: r.id, title: r.title, content: r.content, keywords: r.keywords }))
+    const indexed = await index.ensureIndexed(semanticDocs, budgetMs)
+    const vector = await index.embedQuery(hitSearchQuery(userText, o))
+    if (vector === undefined) return undefined
+    const ranks = index.search(vector, rows.map((r) => r.id), rows.length)
+    return { ranks, pending: indexed.pending }
+  } catch (error) {
+    console.error('[meow-memory] 命中链路语义编码失败，本轮退化为纯词法命中：', error instanceof Error ? error.message : String(error))
+    return undefined
+  }
+}
+
+/** 命中链路实际使用的查询串（④ 短追问改写 + 500 字截断）。
+ *  语义路必须用同一个串编码，否则词法走的是改写后的查询、向量走的是原文。 */
+export function hitSearchQuery(userText: string, o: Partial<InjectOptions> = {}): string {
+  return (o.queryRewrite === true ? rewriteShortQuery(userText, o.previousText ?? '') : userText).slice(0, 500)
 }
 
 /**

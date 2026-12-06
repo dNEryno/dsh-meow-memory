@@ -41,6 +41,7 @@
 - memory_find_similar.param.k: 返回条数。
 - memory_find_similar.param.content_max: 每条内容截断长度，0=全文。
 - memory_find_similar.out.hits.similarity: 余弦相似度 0-1，越高越接近。
+- memory_find_similar.out.hits.semantic: 语义相似度 0-1（语义召回开启时才返回）。字面余弦看不出「意思一样、用词不同」，这一列补的就是那种情况。
 
 ### memory_read
 
@@ -88,6 +89,15 @@
 - memory_restore.description: 把已归档（archived）或已完结（stale）的记忆复活为 active，让它重新参与检索与注入。用于误归档、或某条旧记忆后来又被证明有用。归档条目不会自动复活（整理轮只处理 active），所以这是唯一的人工恢复通道。
 - memory_restore.param.id: 记忆 id（memory_audit 报告或 memory_search status="archived" 结果里给出的 id；短 id 撞车会报错要求完整 id）。
 - memory_restore.out.changed: 是否真的改了状态（本来就 active 时 false，幂等）。
+
+### memory_merge
+
+- memory_merge.description: 把两条内容重复或同义的记忆合成一条：id 那条并进 into 那条，id 转为 archived 并把 into 记作它的 successor——不留悬空归档。同层随时可合；跨层（不同 level）要求语义召回开着、且语义余弦 ≥0.92 兼字面 ≥0.40，否则拒绝。正文不拼接（两条各自的事实硬缝会变成谁都看不懂），只合并关键词并把 importance 取大；要改正文用 memory_update。
+- memory_merge.param.id: 要被并掉的记忆 id（并完变 archived）。
+- memory_merge.param.into: 幸存的那条记忆 id（必须是 active）。
+- memory_merge.out.survivor: 幸存者的完整 id。
+- memory_merge.out.merged: 被并掉那条的完整 id。
+- memory_merge.out.merged_count: 合并后幸存者的关键词个数。
 
 ### privacy
 
