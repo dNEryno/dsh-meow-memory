@@ -277,6 +277,8 @@ const config = z.object({
   rerankTopN: z.number().min(1).max(50).default(8),
   /** 精排置信门槛：低于它的候选排到置信候选之后（不删除）。 */
   rerankMinScore: z.number().min(0).max(1).default(0.5),
+  /** 写入侧判重的精排门槛：双向取较小值 ≥ 它即判「库里已有」，改为更新而非新增。 */
+  dedupRerankScore: z.number().min(0).max(1).default(0.6),
   /** 命中注入块的正文字符预算（0=不限）。超预算条目截断并留 memory_read 提示。 */
   hitMaxChars: z.number().min(0).max(20_000).default(1200),
   /** 琐碎消息（「好的」「继续」「/命令」）跳过命中链路。 */
@@ -513,6 +515,8 @@ interface ResolvedConfig {
   rerankModel: string
   rerankTopN: number
   rerankMinScore: number
+  /** 写入侧判重的精排门槛（默认 0.6）。写入期消费（rememberTool）。 */
+  dedupRerankScore: number
   /** 命中注入字符预算（0=不限）。注入期消费（buildHitInjection）。 */
   hitMaxChars: number
   /** 琐碎消息跳过命中链路（默认开）。注入期消费。 */
@@ -571,6 +575,9 @@ function resolveConfig(config: unknown): ResolvedConfig {
     rerankMinScore: typeof c.rerankMinScore === 'number' && Number.isFinite(c.rerankMinScore) && c.rerankMinScore >= 0 && c.rerankMinScore <= 1
       ? c.rerankMinScore
       : 0.5,
+    dedupRerankScore: typeof c.dedupRerankScore === 'number' && Number.isFinite(c.dedupRerankScore) && c.dedupRerankScore >= 0 && c.dedupRerankScore <= 1
+      ? c.dedupRerankScore
+      : 0.6,
     hitMaxChars: typeof c.hitMaxChars === 'number' && Number.isFinite(c.hitMaxChars) && c.hitMaxChars >= 0
       ? Math.round(c.hitMaxChars)
       : 1200,
@@ -859,7 +866,7 @@ const SETTINGS_SOURCE_WAIT_MS = 250
 // 注册期消费的字段（projectDir/homeDir/enabled/delegate.modelSpec + setPromptLang 的
 // 启动调用）保持冻结：热改需要 dispose+重入，设置页按「需重载」语义对待（#26 同口径）。
 
-const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'hitMaxChars', 'skipTrivial', 'queryRewrite', 'hybridRecall', 'rrfK', 'semanticRecall', 'semanticModel', 'semanticMinScore', 'rerankRecall', 'rerankModel', 'rerankTopN', 'rerankMinScore', 'reinject', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
+const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'hitMaxChars', 'skipTrivial', 'queryRewrite', 'hybridRecall', 'rrfK', 'semanticRecall', 'semanticModel', 'semanticMinScore', 'rerankRecall', 'rerankModel', 'rerankTopN', 'rerankMinScore', 'dedupRerankScore', 'reinject', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
 const LIVE_DREAM_KEYS = ['enabled', 'idleMinutes', 'suppressWindows', 'suppressLeadMinutes', 'checkMinutes', 'timeZone', 'rulesReviewDays'] as const
 
 /** 工作区是否在停用名单（归一后精确匹配）。导出供测试直调。 */
@@ -1443,6 +1450,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     rerankRecall: () => resolved.rerankRecall === true,
     rerankTopN: () => resolved.rerankTopN,
     rerankMinScore: () => resolved.rerankMinScore,
+    dedupRerankScore: () => resolved.dedupRerankScore,
   })
   // 会话列表"已 dream"小月牙信号（用户拍板 2026-08-19）：dream 开始推 dreaming、
   // 完成推 dreamed、有新活动推 active。

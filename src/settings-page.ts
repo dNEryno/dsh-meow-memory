@@ -106,6 +106,7 @@ const FIELDS: GroupSpec[] = [
       { key: 'rerankModel', label: 'settings.field.rerankModel.label', type: 'str', hint: 'settings.field.rerankModel.hint' },
       { key: 'rerankTopN', label: 'settings.field.rerankTopN.label', type: 'num', hint: 'settings.field.rerankTopN.hint' },
       { key: 'rerankMinScore', label: 'settings.field.rerankMinScore.label', type: 'num', hint: 'settings.field.rerankMinScore.hint' },
+    { key: 'dedupRerankScore', label: 'settings.field.dedupRerankScore.label', type: 'num', hint: 'settings.field.dedupRerankScore.hint' },
     ],
   },
   {

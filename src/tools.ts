@@ -213,6 +213,16 @@ const DEDUP_THRESHOLD = 0.8
  *  （0.35，够低，允许完全换措辞；又不至于把「同主题的另一件事」合掉）。 */
 const SEMANTIC_DEDUP_SCORE = 0.95
 const SEMANTIC_DEDUP_LITERAL = 0.35
+/** 写入侧判重的精排门槛（#rerank）：余弦这条线在 0.90~0.95 段彻底分不开——真重复
+ *  与「同主题的另一件事」混在一起，实测取 15 对真重复与 15 对无关对做双向精排，
+ *  真重复取较小侧中位 0.998（最差 0.428）、无关对中位 0.015（最高 0.295），
+ *  0.6 落在两条分布的中间偏安全一侧。必须**双向取较小值**：有一对 cos 仅 0.498，
+ *  正向 0.018、反向 1.000，只看一个方向会把「单侧蕴含」判成重复。 */
+const RERANK_DEDUP_SCORE = 0.6
+/** 送进精排候选打分的余弦候选条数（取语义最近的前 3 条，够覆盖同义改写）。 */
+const RERANK_DEDUP_CANDIDATES = 3
+/** 预筛：进精排前先用余弦挡掉明显无关的，避免把 3 条都给到 0.3 的噪音上白跑模型。 */
+const RERANK_DEDUP_PREFILTER = 0.6
 /** 跨层合并判定（#merge）：用户 2026-12-06 拍板「同级的，或者不同级但是也同义的
  *  也可以合并」。跨层没有「同层」这层保险，只能靠双高门槛：语义 ≥0.92 且字面 ≥0.40。
  *  （全库实测：跨层满足该条件的对约 15 组，人工复核全部是真重复或同一件事的分身。） */
@@ -377,6 +387,10 @@ async function persistVector(index: SemanticIndex | undefined, row: { id: string
 function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): ToolDefinition {
   // 写入侧语义去重（#semantic）：bigram 只看字面，换个说法写同一件事合不掉。
   const semanticOn = (): boolean => reco.semanticRecall?.() === true
+  const rerankDedupOf = (): number => {
+    const value = reco.dedupRerankScore?.()
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : RERANK_DEDUP_SCORE
+  }
   return {
     name: 'memory_remember',
     description: T('memory_remember.description') + privacySuffix(privacy),
@@ -539,6 +553,42 @@ function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): 
             }
           } catch (error) {
             console.error('[meow-memory] 写入侧语义去重失败，退回纯字面判重：', error instanceof Error ? error.message : String(error))
+          }
+        }
+      }
+      // 精排判重（#rerank）：余弦 0.90~0.95 段真重复与「同主题的另一件事」混在一起，
+      // 换个说法写同一件事时余弦常落在这一段、字面又远不到 SEMANTIC_DEDUP_LITERAL，
+      // 于是永远合不掉——库里的重复就是这样一条条攒出来的。精排直接判「这两段话讲的
+      // 是不是同一件事」，实测分布彻底分开（真重复 0.998 / 无关 0.015），故再用它兜一遍。
+      // 必须双向各打一次取较小值（单向会把「单侧蕴含」判成重复）；任何失败 fail-open。
+      if (merged === undefined && semanticOn() && existing.length > 0) {
+        const semIndex = reco.semanticIndex?.(workspace)
+        if (semIndex !== undefined && typeof semIndex.rerankAvailable === 'function' && semIndex.rerankAvailable()) {
+          try {
+            const vector = await semIndex.embedRaw(semanticTextOf({ title: null, content, keywords }))
+            if (vector !== undefined) {
+              const near = semIndex.search(vector, existing.map((r) => r.id), existing.length)
+              const shortlist = near
+                .filter((candidate) => candidate.score >= RERANK_DEDUP_PREFILTER)
+                .slice(0, RERANK_DEDUP_CANDIDATES)
+                .map((candidate) => existing.find((r) => r.id === candidate.id))
+                .filter((r): r is MemoryRow => r !== undefined)
+              for (const row of shortlist) {
+                const mine = [row.title ?? '', (row.keywords ?? []).join(' '), row.content].filter((s) => s.trim().length > 0).join('\n')
+                const theirs = [null, keywords.join(' '), content].filter((s): s is string => typeof s === 'string' && s.trim().length > 0).join('\n')
+                const forward = await semIndex.rerank(mine, [theirs])
+                if (forward === undefined) break
+                const backward = await semIndex.rerank(theirs, [mine])
+                if (backward === undefined) break
+                const score = Math.min(forward[0] ?? 0, backward[0] ?? 0)
+                if (score >= rerankDedupOf()) {
+                  merged = row
+                  break
+                }
+              }
+            }
+          } catch (error) {
+            console.error('[meow-memory] 写入侧精排判重失败，退回前一阶段判定：', error instanceof Error ? error.message : String(error))
           }
         }
       }
@@ -1987,6 +2037,8 @@ export interface RecallOptions {
   rerankTopN?: () => number
   /** 精排置信门槛（活配置 getter）：低于它的候选排到置信候选之后。 */
   rerankMinScore?: () => number
+  /** 写入侧判重的精排门槛（活配置 getter）：双向取较小值 ≥ 它即判「库里已有」。 */
+  dedupRerankScore?: () => number
 }
 
 export function registerMemoryTools(
@@ -1998,6 +2050,7 @@ export function registerMemoryTools(
   register(rememberTool(dir, opts.privacy === true, {
     semanticRecall: opts.semanticRecall,
     semanticIndex: opts.semanticIndex,
+    dedupRerankScore: opts.dedupRerankScore,
   }))
   register(searchTool(dir, {
     hybridRecall: opts.hybridRecall,

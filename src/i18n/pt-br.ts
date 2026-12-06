@@ -118,6 +118,8 @@ export const ptBr: Record<UiKey, string> = {
   'settings.field.rerankTopN.hint': 'Só os primeiros N resultados fundidos passam pelo reranking (padrão 8) — os demais não entrariam no resultado de qualquer forma',
   'settings.field.rerankMinScore.label': 'Piso de confiança do rerank',
   'settings.field.rerankMinScore.hint': 'Candidatos abaixo deste valor não são descartados, apenas movidos para depois dos confiáveis (padrão 0.5); aumentar deixa mais estrito',
+  'settings.field.dedupRerankScore.label': 'Limiar de deduplicação na escrita',
+  'settings.field.dedupRerankScore.hint': 'Ao escrever uma memória nova, o reranker julga "é a mesma coisa?" nos dois sentidos; se ambos atingirem este valor, a entrada existente é tratada como a mesma memória e atualizada em vez de duplicar (padrão 0.6); aumentar prefere adicionar',
   'settings.field.reflect.label': 'Reflexão automática',
   'settings.field.reflect.hint': 'Revisa a memória automaticamente quando a tarefa termina',
   'settings.field.reinject.label': 'Reinjetar memória após compactação',

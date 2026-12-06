@@ -116,6 +116,8 @@ export const zh: Record<UiKey, string> = {
   'settings.field.rerankTopN.hint': '只对融合后的前 N 条做精排（默认 8）——更靠后的条目本来也进不了结果，多做只是白花时间',
   'settings.field.rerankMinScore.label': '精排置信门槛',
   'settings.field.rerankMinScore.hint': '精排分低于此值的候选不会删除，只是排到置信候选之后（默认 0.5）；调高更严格',
+  'settings.field.dedupRerankScore.label': '写入判重门槛',
+  'settings.field.dedupRerankScore.hint': '写入新记忆时，用精排正反各判一次「是不是同一件事」，两边都不低于此值就当作库里已有、改为更新那条（默认 0.6）；调高更保守、宁可新增',
   'settings.field.reflect.label': '自动反思',
   'settings.field.reflect.hint': '任务结束后自动回顾记忆',
   'settings.field.reinject.label': '压缩后重新注入记忆',

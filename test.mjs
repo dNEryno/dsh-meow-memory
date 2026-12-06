@@ -4165,6 +4165,102 @@ rmSync(wsNoDb, { recursive: true, force: true })
   try { rmSync(wsR, { recursive: true, force: true }) } catch {}
 }
 
+// ── 写入侧精排判重（#rerank）：换个说法写同一件事，余弦卡在 0.90~0.95 合不掉，精排判 ──
+{
+  const wsD = mkdtempSync(join(tmpdir(), 'mm-deduprr-'))
+  const dbD = new MemoryDb(memoryDbPath(wsD))
+  const modD = await import('./lib/index.js')
+  const execD = (sid = 's-drr') => ({ agent: { session: { header: { cwd: wsD, id: sid } } } })
+
+  // 原条目：库里的既有记忆
+  const origin = await (async () => {
+    const reg = []
+    modD.registerMemoryTools((t) => reg.push(t), '.dsh-meow')
+    const by = Object.fromEntries(reg.map((t) => [t.name, t]))
+    return by.memory_remember.execute({
+      level: 'lesson',
+      content: '验证 Windows 计划任务是否真的跑过，要看 schtasks /Query 的 Last Run Time 和 Last Result；光看脚本自己写的日志文件存不存在会误判成「没触发」。',
+      project: 'dsh',
+      importance: 3,
+    }, execD())
+  })()
+
+  // 假索引：余弦 0.93（刻意低于 SEMANTIC_DEDUP_SCORE 0.95，让语义那条路合不掉），
+  // 精排由 rerankScores 控制。
+  const makeIndex = (forward, backward, opts = {}) => {
+    const calls = { rerank: 0 }
+    const index = {
+      ensureIndexed: async (docs) => ({ encoded: docs.length, pending: 0 }),
+      embedRaw: async () => Float32Array.from([1, 0]),
+      search: () => [{ id: String(origin.id), score: 0.93 }],
+      vectorOf: () => undefined,
+      rerankAvailable: () => opts.available !== false,
+      // 第一次调用是「新内容 → 既有条目」，第二次是反方向；两边各返回一个分。
+      rerank: async () => {
+        calls.rerank++
+        if (opts.throw === true) throw new Error('rr boom')
+        return [calls.rerank === 1 ? forward : backward]
+      },
+    }
+    return { index, calls }
+  }
+
+  const paraphrase = '查计划任务有没有执行，必须看 Last Run Time 与 Last Result，别因为日志文件没生成就下结论说没跑。'
+
+  // 1) 双向都高分 → 判为同一件事，合并进原条目
+  const hi = makeIndex(0.91, 0.88)
+  const regHi = []
+  modD.registerMemoryTools((t) => regHi.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => hi.index, dedupRerankScore: () => 0.6 })
+  const byHi = Object.fromEntries(regHi.map((t) => [t.name, t]))
+  const hiRes = await byHi.memory_remember.execute({ level: 'lesson', content: paraphrase, project: 'dsh', importance: 3 }, execD('s-drr-hi'))
+  check('dedup-rerank: 双向高分时并入既有条目（不新增）', hiRes.merged === true && String(hiRes.id) === String(origin.id), JSON.stringify(hiRes))
+  check('dedup-rerank: 双向各打了一次分', hi.calls.rerank === 2, String(hi.calls.rerank))
+
+  // 2) 双向都低分 → 不是同一件事，照常新增
+  const lo = makeIndex(0.2, 0.15)
+  const regLo = []
+  modD.registerMemoryTools((t) => regLo.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => lo.index, dedupRerankScore: () => 0.6 })
+  const byLo = Object.fromEntries(regLo.map((t) => [t.name, t]))
+  const loRes = await byLo.memory_remember.execute({ level: 'lesson', content: 'Hedgehog 2 的 SSL 证书续期要在每月 1 号前跑 acme.sh，逾期会 403。', project: 'dsh', importance: 2 }, execD('s-drr-lo'))
+  check('dedup-rerank: 双向低分时照常新增', loRes.merged === false, JSON.stringify(loRes))
+
+  // 3) 单向高、反向低 → 单侧蕴含，不是重复
+  const oneWay = makeIndex(0.95, 0.1)
+  const regOne = []
+  modD.registerMemoryTools((t) => regOne.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => oneWay.index, dedupRerankScore: () => 0.6 })
+  const byOne = Object.fromEntries(regOne.map((t) => [t.name, t]))
+  const oneRes = await byOne.memory_remember.execute({ level: 'lesson', content: 'Last Result 是 1 表示计划任务的动作执行失败，常见原因是空密码账户无法在无人值守下运行。', project: 'dsh', importance: 2 }, execD('s-drr-one'))
+  check('dedup-rerank: 单向高分反向低分不判重复', oneRes.merged === false, JSON.stringify(oneRes))
+
+  // 4) 精排不可用 → 不调用、退回前一阶段
+  const off = makeIndex(0.99, 0.99, { available: false })
+  const regOff = []
+  modD.registerMemoryTools((t) => regOff.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => off.index, dedupRerankScore: () => 0.6 })
+  const byOff = Object.fromEntries(regOff.map((t) => [t.name, t]))
+  const offRes = await byOff.memory_remember.execute({ level: 'lesson', content: 'Task Scheduler 的 History 默认关闭，要手工启用才能看到每次触发记录。', project: 'dsh', importance: 2 }, execD('s-drr-off'))
+  check('dedup-rerank: 精排不可用时不调用', off.calls.rerank === 0, String(off.calls.rerank))
+  check('dedup-rerank: 精排不可用时照常写入', offRes.merged === false, JSON.stringify(offRes))
+
+  // 5) 精排抛错 → fail-open，不阻塞写入
+  const boom = makeIndex(0.9, 0.9, { throw: true })
+  const regBoom = []
+  modD.registerMemoryTools((t) => regBoom.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => boom.index, dedupRerankScore: () => 0.6 })
+  const byBoom = Object.fromEntries(regBoom.map((t) => [t.name, t]))
+  const boomRes = await byBoom.memory_remember.execute({ level: 'lesson', content: 'schtasks /Query 的 /V 参数才会输出 Last Run Time 这类详细字段。', project: 'dsh', importance: 2 }, execD('s-drr-boom')).then((v) => v, () => null)
+  check('dedup-rerank: 精排抛错不阻塞写入', boomRes !== null && boomRes.ok === true, JSON.stringify(boomRes))
+
+  // 6) 语义关着 → 一次都不调用
+  const regSoff = []
+  modD.registerMemoryTools((t) => regSoff.push(t), '.dsh-meow')
+  const bySoff = Object.fromEntries(regSoff.map((t) => [t.name, t]))
+  const soff = await bySoff.memory_remember.execute({ level: 'lesson', content: '计划任务要在系统时区里看，跨时区导出会差 8 小时。', project: 'dsh', importance: 2 }, execD('s-drr-semitoff'))
+  check('dedup-rerank: 语义关着时不新增条目也算成功写入', soff.merged === false && soff.ok === true, JSON.stringify(soff))
+
+  dbD.close()
+  closeAllDbs()
+  try { rmSync(wsD, { recursive: true, force: true }) } catch {}
+}
+
 // 信任门隔离收尾（#64）：env 装回、临时 home 清掉。
 if (savedTestEnvHome === undefined) delete process.env.MEOW_MEMORY_HOME
 else process.env.MEOW_MEMORY_HOME = savedTestEnvHome

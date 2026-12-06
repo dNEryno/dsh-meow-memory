@@ -127,6 +127,8 @@ export const en: Record<UiKey, string> = {
   'settings.field.rerankTopN.hint': 'Only the first N fused hits are reranked (default 8) — anything below that would not make the result anyway',
   'settings.field.rerankMinScore.label': 'Rerank confidence floor',
   'settings.field.rerankMinScore.hint': 'Candidates scoring below this are not dropped, only moved behind the confident ones (default 0.5); raising it is stricter',
+  'settings.field.dedupRerankScore.label': 'Write dedup threshold',
+  'settings.field.dedupRerankScore.hint': 'When writing a new memory, the reranker judges "same thing?" in both directions; if both sides reach this value the existing entry is treated as the same memory and updated instead of adding a duplicate (default 0.6); raising it prefers adding',
   'settings.field.reflect.label': 'Automatic reflection',
   'settings.field.reflect.hint': 'Review memory automatically after a task ends',
   'settings.field.reinject.label': 'Re-inject memory after compaction',

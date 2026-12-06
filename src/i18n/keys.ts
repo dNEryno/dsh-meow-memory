@@ -110,6 +110,8 @@ export const UI_KEYS = [
   'settings.field.rerankTopN.hint',
   'settings.field.rerankMinScore.label',
   'settings.field.rerankMinScore.hint',
+  'settings.field.dedupRerankScore.label',
+  'settings.field.dedupRerankScore.hint',
   'settings.field.reflect.label',
   'settings.field.reflect.hint',
   'settings.field.reinject.label',
