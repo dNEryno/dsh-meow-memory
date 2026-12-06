@@ -57,6 +57,7 @@
 - memory_update.param.goal: Nova frase de objetivo (topic).
 - memory_update.param.project: Novo nome de projeto (project/fact/lesson/rules/topic); use "global" para informações aplicáveis globalmente; separe vários projetos por vírgula; uma string vazia limpa o campo (sem rótulo).
 - memory_update.param.keywords: Palavras-chave que você escolhe (corrija-as ou amplie-as sempre que notar que estão erradas; omitir o parâmetro ou passar um array vazio deixa as palavras-chave intactas). Um array JSON ou uma string separada por vírgulas funcionam.
+- memory_update.param.successor_id: id da sucessora, obrigatório apenas ao arquivar (status=archived) uma entrada com importance>=3 — aponte para a memória mais nova que a substitui (ela precisa existir, estar active e não ser a própria entrada). Sem sucessora, não arquive: conserte o content para que continue utilizável.
 
 ### memory_project
 
@@ -73,6 +74,20 @@
 - memory_home.description: Visualiza ou troca o diretório global de dados do meow-memory (onde ficam dados em nível de instância, como logs e o ledger da janela de dream; o armazenamento de memória em si fica dentro de cada projeto e não é afetado). Chame sem parâmetros para obter o diretório atual e os locais reais dos três presets; a troca move automaticamente o conteúdo do diretório antigo (mover no mesmo disco / copiar entre discos). Após uma cópia entre discos, o diretório antigo é mantido, não excluído — lembre o usuário de apagá-lo manualmente depois de verificar; se várias instâncias do dsh compartilharem um mesmo diretório, lembre o usuário de atualizá-las em conjunto. Chame isto quando o usuário quiser mover os dados de memória ou os logs para fora do disco do sistema ou para outro local. A troca persiste entre reinícios por meio de um arquivo de ponteiro em $DSH_HOME/storages/meow-memory-home.json.
 - memory_home.param.target: Local de destino. Ou um marcador de preset: default = home do usuário do sistema (o padrão), dsh-storage = pasta meow-memory dentro das storages da home do DSH, plugin-root = pasta de storage ao lado do próprio plugin; ou um caminho absoluto. Omita para visualizar o estado atual sem alterar nada.
 - memory_home.out.note: Resultado da visualização/troca: o diretório atual ou o novo, quantos arquivos foram movidos e o que fazer com o diretório antigo.
+
+### memory_audit
+
+- memory_audit.description: Exame de saúde da memória (somente leitura; não altera nada). Devolve três grupos: pares quase duplicados entre níveis (o mesmo conteúdo guardado como fact e como lesson, etc.), entradas frias (nunca acertadas por busca alguma, antigas, de baixa importância — as mais prováveis de serem peso morto) e entradas arquivadas (arquivar não é apagar; memory_restore traz de volta). Chame quando o usuário perguntar se o armazenamento precisa de limpeza, se há duplicatas ou o que é inútil — mostre o relatório e deixe o usuário decidir; nunca arquive por conta própria.
+- memory_audit.param.min_age_days: Idade mínima de uma entrada fria em dias (padrão 90): só entram as que não são atualizadas há pelo menos isso.
+- memory_audit.param.max_importance: Importância máxima de uma entrada fria (padrão 2): só entram as de importância <= esse valor, então entradas antigas mas importantes nunca são reportadas como frias.
+- memory_audit.param.limit: Máximo de linhas por grupo (padrão 20, limite 100).
+- memory_audit.out.note: O critério usado nesta execução: tamanho do armazenamento ativo, limites de entrada fria, limite de duplicidade.
+
+### memory_restore
+
+- memory_restore.description: Traz uma memória arquivada ou obsoleta de volta para active, fazendo-a participar de novo da recuperação e da injeção. Use para arquivamento acidental, ou para uma memória antiga que se revelou importante. Entradas arquivadas nunca voltam sozinhas (as rodadas de dream tratam apenas de active), então este é o único caminho manual de recuperação.
+- memory_restore.param.id: id da memória (do relatório de memory_audit ou de memory_search com status="archived"; um id curto ambíguo falha e pede o id completo).
+- memory_restore.out.changed: Se o status realmente mudou (false e idempotente quando a linha já estava active).
 
 ### privacy
 

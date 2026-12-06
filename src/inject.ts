@@ -106,6 +106,17 @@ export interface SessionSeen {
   reinjectPending: boolean
   /** 当前 project 锚定（最近一次带 project 参数的 memory 工具调用）：命中检索限定"全局+当前项目"。 */
   currentProject: string | null
+  /** 整理轮归档回执（2026-12-06）：本窗口 dream 收尾时写一次，下一条含真实用户消息的
+   *  注入里报一行「本次归档 N 条（其中重要 M 条）」，随后清空。归档是不可逆的静默操作，
+   *  用户事后只能靠回执知道「我的记忆被收走了多少」。 */
+  archiveReceipt: ArchiveReceipt | null
+}
+
+/** 归档回执载荷：archived=本次归档条数，important=其中 importance≥3 的条数。 */
+export interface ArchiveReceipt {
+  archived: number
+  important: number
+  at: number
 }
 
 /** projectsQueried 保留上限：压缩重注入的项目全景个数上限（防极端会话注入膨胀）。 */
@@ -126,9 +137,24 @@ function readSeenFile(workspace: string, sessionId: string, dir: string): Sessio
       projectsQueried: Array.isArray(parsed.projectsQueried) ? parsed.projectsQueried.filter((x): x is string => typeof x === 'string') : [],
       reinjectPending: parsed.reinjectPending === true,
       currentProject: typeof parsed.currentProject === 'string' && parsed.currentProject.length > 0 ? parsed.currentProject : null,
+      archiveReceipt: readReceipt(parsed.archiveReceipt),
     }
   } catch {
-    return { injected: [], searched: [], accessed: [], written: [], projectsQueried: [], reinjectPending: false, currentProject: null }
+    return { injected: [], searched: [], accessed: [], written: [], projectsQueried: [], reinjectPending: false, currentProject: null, archiveReceipt: null }
+  }
+}
+
+/** 归档回执解析：字段缺失/类型不对一律当没有（旧会话文件没有这个键）。 */
+function readReceipt(raw: unknown): ArchiveReceipt | null {
+  if (raw === null || typeof raw !== 'object') return null
+  const r = raw as { archived?: unknown; important?: unknown; at?: unknown }
+  const archived = Number(r.archived)
+  const important = Number(r.important)
+  if (!Number.isFinite(archived) || archived <= 0) return null
+  return {
+    archived: Math.round(archived),
+    important: Number.isFinite(important) && important > 0 ? Math.round(important) : 0,
+    at: Number.isFinite(Number(r.at)) ? Number(r.at) : Date.now(),
   }
 }
 
@@ -144,7 +170,31 @@ function writeSeenFile(workspace: string, sessionId: string, seen: SessionSeen, 
     projectsQueried: seen.projectsQueried,
     reinjectPending: seen.reinjectPending,
     currentProject: seen.currentProject,
+    archiveReceipt: seen.archiveReceipt,
   }), 'utf8')
+}
+
+/** 读归档回执（本窗口整理轮留下的），无则 null。 */
+export function readArchiveReceipt(workspace: string, sessionId: string, dir = '.dsh-meow'): ArchiveReceipt | null {
+  return readSeenFile(workspace, sessionId, dir).archiveReceipt
+}
+
+/** 写归档回执（dream 收尾调用）：下一条含真实用户消息的注入报一次，随后被
+ *  takeArchiveReceipt 清掉——归档不可逆，用户至少要被告知"收走了多少"。 */
+export function setArchiveReceipt(workspace: string, sessionId: string, receipt: ArchiveReceipt | null, dir = '.dsh-meow'): void {
+  const seen = readSeenFile(workspace, sessionId, dir)
+  seen.archiveReceipt = receipt
+  writeSeenFile(workspace, sessionId, seen, dir)
+}
+
+/** 取走归档回执（读后即清）：命中注入里报一行就够，不重复打扰。 */
+export function takeArchiveReceipt(workspace: string, sessionId: string, dir = '.dsh-meow'): ArchiveReceipt | null {
+  const seen = readSeenFile(workspace, sessionId, dir)
+  const receipt = seen.archiveReceipt
+  if (receipt === null) return null
+  seen.archiveReceipt = null
+  writeSeenFile(workspace, sessionId, seen, dir)
+  return receipt
 }
 
 /** 读本会话已注入 id 列表（文件不存在返回空数组）。 */
@@ -675,7 +725,9 @@ export function buildHitInjection(
   // 超预算的条目按可用余量截断，并在原处留下 memory_read 取全文的提示——记忆不丢，
   // 只是不在这一轮全量展示。预算 0 = 旧行为（不限长）。
   const budget = Number.isInteger(o.hitMaxChars) && (o.hitMaxChars as number) > 0 ? (o.hitMaxChars as number) : 0
-  let used = lines[0].length
+  // 预算要覆盖整块（含标题行与末尾边界行），否则实测会超出去二三十字。
+  const boundary = lbl('inject.boundary')
+  let used = lines[0].length + boundary.length + 1
   const included: typeof fresh = []
   for (const h of fresh) {
     // 原文视图：归属 + 完整 id + 绝对/相对时间戳（记忆时间戳=updated_at 最后更新时间；无时间戳不显示），第二行完整内容。
@@ -701,7 +753,7 @@ export function buildHitInjection(
     included.push(h)
   }
   if (lines.length === 1) return null // 预算太小，一条都放不下
-  lines.push(lbl('inject.boundary')) // #115：命中块同样贴在用户消息前，同款边界
+  lines.push(boundary) // #115：命中块同样贴在用户消息前，同款边界
   const text = lines.join('\n').trimEnd()
   // 只有真正写进本文的条目才算「已见」与「用过」——被预算挤掉的留到下一轮命中，
   // 不能因为算过一遍分就永久标记为已见（那会让它们在本次会话里彻底沉默）。

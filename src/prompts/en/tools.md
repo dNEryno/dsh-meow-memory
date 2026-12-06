@@ -57,6 +57,7 @@
 - memory_update.param.goal: New goal sentence (topic).
 - memory_update.param.project: New project name (project/fact/lesson/rules/topic); use "global" for globally applicable information; comma-separate several projects; an empty string clears it (unlabeled).
 - memory_update.param.keywords: Keywords you choose (fix or extend them whenever you notice they are off; omitting the parameter or passing an empty array leaves the keywords untouched). A JSON array or a comma-separated string both work.
+- memory_update.param.successor_id: Successor id, required only when archiving (status=archived) an entry with importance>=3 — point at the newer memory that supersedes it (it must exist, be active, and not be the entry itself). With no successor, do not archive: fix the content so it stays usable.
 
 ### memory_project
 
@@ -73,6 +74,20 @@
 - memory_home.description: View or switch the meow-memory global data directory (where instance-level data such as logs and the dream window ledger lives; the memory store itself sits inside each project and is unaffected). Call without parameters to get the current directory and the real locations of the three presets; switching automatically moves the old directory contents over (same-disk move / cross-disk copy). After a cross-disk copy the old directory is kept, not deleted - remind the user to delete it manually once verified; if several dsh instances share one directory, remind the user to update them together. Call this when the user wants to move memory data or logs off the system drive or to another location. A switch persists across restarts via a pointer file at $DSH_HOME/storages/meow-memory-home.json.
 - memory_home.param.target: Target location. Either a preset marker: default = system user home (the default), dsh-storage = meow-memory folder under the DSH home's storages, plugin-root = storage folder next to the plugin itself; or an absolute path. Omit to view the current state without changing anything.
 - memory_home.out.note: View/switch result: the current or new directory, how many files were moved, and what to do with the old directory.
+
+### memory_audit
+
+- memory_audit.description: Memory health check (read-only; changes nothing). Returns three groups: near-duplicate pairs across levels (the same content stored both as a fact and as a lesson, etc.), cold entries (never matched by any search, old, low importance - the likeliest dead weight), and archived entries (archiving is not deletion; memory_restore brings them back). Call it when the user asks whether the memory store needs cleanup, whether there are duplicates, or which entries are useless - show the report and let the user decide; never archive on your own.
+- memory_audit.param.min_age_days: Minimum age of a cold entry in days (default 90): only entries not updated for at least this long are listed.
+- memory_audit.param.max_importance: Maximum importance of a cold entry (default 2): only entries with importance <= this value are listed, so old but important entries are never reported as cold.
+- memory_audit.param.limit: Maximum rows per group (default 20, capped at 100).
+- memory_audit.out.note: The criteria used for this run: live store size, cold-entry thresholds, duplicate threshold.
+
+### memory_restore
+
+- memory_restore.description: Bring an archived or stale memory back to active so it participates in retrieval and injection again. Use it for an accidental archive, or for an old memory that turned out to matter. Archived entries are never revived automatically (dream rounds only touch active rows), so this is the only manual recovery path.
+- memory_restore.param.id: Memory id (from a memory_audit report or from memory_search with status="archived"; an ambiguous short id fails and asks for the full id).
+- memory_restore.out.changed: Whether the status actually changed (false and idempotent when the row was already active).
 
 ### privacy
 

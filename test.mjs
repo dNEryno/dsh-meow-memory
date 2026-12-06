@@ -239,7 +239,7 @@ check('update by prefix', db.update('topic', topicId.slice(0, 8), { status: 'act
   mod.registerMemoryTools((t) => without.push(t), '.dsh-meow')
   const rememberOff = without.find((t) => t.name === 'memory_remember')
   check('privacy: off（默认）→ 描述不含红线句', !String(rememberOff?.description ?? '').includes('隐私红线'))
-  check('privacy: off → 工具注册数不变（opts 兼容旧两参调用）', without.length === 7)
+  check('privacy: off → 工具注册数不变（opts 兼容旧两参调用）', without.length === 9)
 }
 
 // ── dream v2 数据层：时间前缀 id / 新列 / status 检索语义 / windows ────────
@@ -1428,7 +1428,7 @@ function makeCtx(subagents) {
 
 const { ctx, tools, handlers } = makeCtx()
 await applyGateOff(ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
-check('eight tools registered', tools.length === 8 && ['memory_remember', 'memory_search', 'memory_find_similar', 'memory_read', 'memory_update', 'memory_dream', 'memory_project', 'memory_home']
+check('ten tools registered', tools.length === 10 && ['memory_remember', 'memory_search', 'memory_find_similar', 'memory_read', 'memory_audit', 'memory_restore', 'memory_update', 'memory_dream', 'memory_project', 'memory_home']
   .every((name) => tools.some((t) => t.name === name)), `got ${tools.map((t) => t.name).join(',')}`)
 
 // memory_home 工具：查询 / 非法 target 防误切 / 合法切换（走 switchHomeDir 真链路）
@@ -3191,7 +3191,7 @@ setPromptLang('zh')
 // ③ 未被 user 层覆盖的字段仍按 patch 层跑（user 层是字段级覆盖、不是整层替换）
 const sc3 = makeSettingsCtx({ promptLang: 'zh' })
 await applyGateOff(sc3.ctx, { enabled: true, projectDir: '.dsh-meow', hitTopK: 9 })
-check('issue#21 未被 user 层覆盖的字段仍走 patch（工具照常注册）', sc3.tools.length === 8, `got ${sc3.tools.length}`)
+check('issue#21 未被 user 层覆盖的字段仍走 patch（工具照常注册）', sc3.tools.length === 10, `got ${sc3.tools.length}`)
 
 // ── 0.1.7 宿主盲区补丁：describe 值冻结修正 + homeDirPresets 注入 + write 热切换 ──
 // 0.1.7 的 SettingsForms.write 只落盘从不重载 entry：describe 的 value 冻结在启动值、
@@ -3808,6 +3808,112 @@ rmSync(wsNoDb, { recursive: true, force: true })
   check('config: skipTrivial 出厂默认开', CD2.skipTrivial === true && fd2({ key: 'skipTrivial' }) === true, String(CD2.skipTrivial))
   check('config: queryRewrite 出厂默认开', CD2.queryRewrite === true && fd2({ key: 'queryRewrite' }) === true, String(CD2.queryRewrite))
   void DAY2
+}
+
+// ── ①⑤⑥ 记忆体检 memory_audit（只读）+ memory_restore（归档可复活）──────────
+{
+  const wsA = mkdtempSync(join(tmpdir(), 'mm-audit-'))
+  const dbA = new MemoryDb(memoryDbPath(wsA))
+  const modA = await import('./lib/index.js')
+  const regA = []
+  modA.registerMemoryTools((t) => regA.push(t), '.dsh-meow')
+  check('audit: memory_audit 与 memory_restore 已注册（registerMemoryTools 九个）', regA.length === 9 && ['memory_audit', 'memory_restore'].every((n) => regA.some((t) => t.name === n)), regA.map((t) => t.name).join(','))
+  const byA = Object.fromEntries(regA.map((t) => [t.name, t]))
+  const execA = (sid = 's-audit') => ({ agent: { session: { header: { cwd: wsA, id: sid } } } })
+
+  const oldAt = Date.now() - 200 * 86_400_000
+  const cold = dbA.insert({ level: 'lesson', content: '很久以前的一条冷经验：老机器端口 3081 固定不变', project: 'p', importance: 1, keywords: ['端口', '3081'], updated_at: oldAt, last_accessed_at: null })
+  const hot = dbA.insert({ level: 'fact', content: '常用事实：新机器部署端口换成 zzzz-9999 了', project: 'p', importance: 2, keywords: ['部署', '端口'], hit_count: 40, last_accessed_at: Date.now() })
+  const arch = dbA.insert({ level: 'lesson', content: '已归档：旧的构建命令 npm run build:old', project: 'p', importance: 2, keywords: ['构建'], status: 'archived' })
+  const dupText = '数据库每周日凌晨三点自动全量备份到 D 盘'
+  const dupA = dbA.insert({ level: 'fact', content: dupText, project: 'p', importance: 2, keywords: ['备份', '凌晨'] })
+  const dupB = dbA.insert({ level: 'lesson', content: dupText, project: 'p', importance: 3, keywords: ['备份', '凌晨'] })
+
+  // 只读断言：体检前后逐行序列化必须逐字节一致
+  const snapA = () => JSON.stringify(['soul', 'user', 'project', 'fact', 'lesson', 'topic', 'rules'].map((lv) => dbA.list(lv, {})))
+  const beforeA = snapA()
+  const report = await byA.memory_audit.execute({}, execA()).then((r) => r, (e) => e)
+  const afterA = snapA()
+  check('audit: 体检只读——前后逐行完全一致', beforeA === afterA)
+  check('audit: 报告是对象且带 note', report !== null && typeof report === 'object' && typeof report.note === 'string', String(report?.note ?? report?.message ?? '').slice(0, 120))
+  check('audit: counts 三组齐备', report?.counts !== undefined && ['duplicates', 'cold', 'archived'].every((k) => typeof report.counts[k] === 'number'), JSON.stringify(report?.counts))
+  check('audit: 冷条目只收「从未命中 + 老 + importance≤2」', Array.isArray(report?.cold) && report.cold.some((c) => c.id === cold.id) && !report.cold.some((c) => c.id === hot.id), JSON.stringify(report?.cold?.map((c) => c.id)))
+  check('audit: 跨层重复对能识别（同文 fact+lesson）', Array.isArray(report?.duplicates) && report.duplicates.some((d) => [d.idA, d.idB].includes(dupA.id) && [d.idA, d.idB].includes(dupB.id)), JSON.stringify(report?.duplicates))
+  check('audit: 归档条目单列（不当成冷条目）', Array.isArray(report?.archived) && report.archived.some((a) => a.id === arch.id) && !report.cold.some((c) => c.id === arch.id))
+  check('audit: 结构里不出现 archived 之外的写操作字段', !('restored' in (report ?? {})) && !('changed' in (report ?? {})))
+
+  const r1 = await byA.memory_restore.execute({ id: arch.id }, execA())
+  check('restore: 归档条目复活为 active', r1?.ok === true && r1?.changed === true && dbA.findById(arch.id)?.row.status === 'active' && r1?.previous_status === 'archived', JSON.stringify(r1))
+  const r2 = await byA.memory_restore.execute({ id: arch.id }, execA())
+  check('restore: 已 active 时幂等、不改动', r2?.ok === true && r2?.changed === false, JSON.stringify(r2))
+  const staleRow = dbA.insert({ level: 'project', content: '旧 todo：把导出功能做完', project: 'p', subcategory: 'todo', importance: 2, status: 'stale' })
+  const r3 = await byA.memory_restore.execute({ id: staleRow.id }, execA())
+  check('restore: stale 的 todo 也能复活', r3?.ok === true && r3?.changed === true && r3?.previous_status === 'stale' && dbA.findById(staleRow.id)?.row.status === 'active', JSON.stringify(r3))
+  const rMissing = await byA.memory_restore.execute({ id: 'ffffffff-ffffffffffffffffffffffff' }, execA())
+  check('restore: 不存在返回 ok:false', rMissing?.ok === false, JSON.stringify(rMissing))
+  const amb1 = dbA.insert({ id: 'zzambig1-' + '0'.repeat(26), level: 'fact', content: '歧义甲', project: 'p' })
+  const amb2 = dbA.insert({ id: 'zzambig2-' + '0'.repeat(26), level: 'fact', content: '歧义乙', project: 'p' })
+  void amb1
+  void amb2
+  const ambErr = await byA.memory_restore.execute({ id: 'zzambig' }, execA()).then(() => null, (e) => e)
+  check('restore: 短 id 前缀碰撞直接报错不猜', ambErr !== null && String(ambErr.message).includes('2 条'), String(ambErr?.message ?? '').slice(0, 80))
+  check('restore: 回执带 level 与 previous_status', r1?.level === 'lesson' && r1?.previous_status === 'archived', JSON.stringify(r1))
+
+  dbA.close()
+  closeAllDbs()
+  try { rmSync(wsA, { recursive: true, force: true }) } catch {}
+}
+
+// ── 归档护栏 + 归档回执（用户 2026-12-06：攒的记忆不能被静默收走）──────────
+{
+  const wsG = mkdtempSync(join(tmpdir(), 'mm-guard-'))
+  const dbG = new MemoryDb(memoryDbPath(wsG))
+  const modG = await import('./lib/index.js')
+  const regG = []
+  modG.registerMemoryTools((t) => regG.push(t), '.dsh-meow')
+  const byG = Object.fromEntries(regG.map((t) => [t.name, t]))
+  const execG = (sid = 's-guard') => ({ agent: { session: { header: { cwd: wsG, id: sid } } } })
+
+  // 重要条目：没有接班人 → 拒绝归档
+  const vital = dbG.insert({ level: 'rules', content: '重要规则：动用户记忆前必须先完整备份', project: '全局', importance: 4, keywords: ['备份', '记忆'] })
+  const noSucc = await byG.memory_update.execute({ id: vital.id, status: 'archived' }, execG()).then(() => null, (e) => e)
+  check('guard: importance≥3 归档缺 successor_id 直接拒绝', noSucc !== null && String(noSucc.message).includes('successor_id'), String(noSucc?.message ?? '').slice(0, 80))
+  check('guard: 被拒绝时条目仍是 active', dbG.findById(vital.id)?.row.status === 'active')
+
+  // 接班人必须存在、active、且不是自己
+  const ghost = await byG.memory_update.execute({ id: vital.id, status: 'archived', successor_id: 'ffffffff-ffffffffffffffffffffffff' }, execG()).then(() => null, (e) => e)
+  check('guard: 接班人不存在时拒绝', ghost !== null && String(ghost.message).includes('不存在'), String(ghost?.message ?? '').slice(0, 80))
+  const selfSucc = await byG.memory_update.execute({ id: vital.id, status: 'archived', successor_id: vital.id }, execG()).then(() => null, (e) => e)
+  check('guard: 接班人指向自己时拒绝', selfSucc !== null && String(selfSucc.message).includes('自己'), String(selfSucc?.message ?? '').slice(0, 80))
+  const archivedSucc = dbG.insert({ level: 'rules', content: '已作废的旧规则', project: '全局', importance: 3, status: 'archived' })
+  const deadSucc = await byG.memory_update.execute({ id: vital.id, status: 'archived', successor_id: archivedSucc.id }, execG()).then(() => null, (e) => e)
+  check('guard: 接班人不是 active 时拒绝', deadSucc !== null && String(deadSucc.message).includes('active'), String(deadSucc?.message ?? '').slice(0, 80))
+
+  // 有合法接班人 → 放行，并留下归档回执
+  const heir = dbG.insert({ level: 'rules', content: '新规则（取代旧的备份规则）：装插件或写配置前先完整备份', project: '全局', importance: 4, keywords: ['备份', '插件'] })
+  const okArch = await byG.memory_update.execute({ id: vital.id, status: 'archived', successor_id: heir.id }, execG())
+  check('guard: 有 active 接班人时归档放行', okArch?.ok === true && dbG.findById(vital.id)?.row.status === 'archived', JSON.stringify(okArch))
+  const rec1 = modG.readArchiveReceipt(wsG, 's-guard')
+  check('receipt: 归档后写入回执（总数与重要数）', rec1 !== null && rec1.archived === 1 && rec1.important === 1, JSON.stringify(rec1))
+
+  // 低重要度条目归档不需要接班人，也计入回执（不算重要）
+  const trivialRow = dbG.insert({ level: 'fact', content: '随手记的一条不重要事实', project: 'p', importance: 1, keywords: ['随手'] })
+  const okLow = await byG.memory_update.execute({ id: trivialRow.id, status: 'archived' }, execG())
+  check('guard: importance<3 归档无需接班人', okLow?.ok === true && dbG.findById(trivialRow.id)?.row.status === 'archived', JSON.stringify(okLow))
+  const rec2 = modG.readArchiveReceipt(wsG, 's-guard')
+  check('receipt: 低重要度只加总数不加重要数', rec2 !== null && rec2.archived === 2 && rec2.important === 1, JSON.stringify(rec2))
+
+  // 读后即清（一次性播报，不重复打扰）
+  const taken = modG.takeArchiveReceipt(wsG, 's-guard')
+  check('receipt: take 取走内容', taken !== null && taken.archived === 2, JSON.stringify(taken))
+  check('receipt: take 之后再读为空', modG.takeArchiveReceipt(wsG, 's-guard') === null && modG.readArchiveReceipt(wsG, 's-guard') === null)
+
+  // 旧会话文件没有 archiveReceipt 键时不能炸
+  check('receipt: 无回执的会话读出 null', modG.readArchiveReceipt(wsG, 's-never-dreamed') === null)
+
+  dbG.close()
+  closeAllDbs()
+  try { rmSync(wsG, { recursive: true, force: true }) } catch {}
 }
 
 // 信任门隔离收尾（#64）：env 装回、临时 home 清掉。

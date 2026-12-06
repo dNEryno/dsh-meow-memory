@@ -57,6 +57,7 @@
 - memory_update.param.goal: 新目标句（topic）。
 - memory_update.param.project: 新项目名（project/fact/lesson/rules/topic）；全局信息填"全局"；多个项目用英文逗号分隔；传空字符串 = 清空归属（未标记）。
 - memory_update.param.keywords: 手动指定关键词（发现不准时主动修正/补充；不传或空数组 = 不更新关键词）。JSON 数组或逗号分隔字符串均可。
+- memory_update.param.successor_id: 归档接班人 id：只有 status=archived 且 importance≥3 时必填——指向取代它的那条新记忆（必须存在、active、不能是自己）。没有接班人就不要归档，改内容让它继续可用。
 
 ### memory_project
 
@@ -73,6 +74,20 @@
 - memory_home.description: 查看/切换 meow-memory 的全局数据目录（日志、梦境窗口账本等实例级数据的存放位置，记忆库本体在每个项目内、不受影响）。不带参数调用=返回当前目录与三个预设的实际位置；切换时会自动把旧目录内容整体搬过去（同盘为移动、跨盘为复制），跨盘复制时旧目录保留不删，需提醒用户确认后手动删除；若用户本机跑着多个 dsh 实例共享同一目录，请提醒它们应同步修改。当用户表示想把记忆数据/日志挪出 C 盘、换到别的盘或目录时调用。切换结果写在稳定位置指针（$DSH_HOME/storages/meow-memory-home.json），跨重启仍生效。
 - memory_home.param.target: 目标位置。三选一传预设标记：default=系统用户主目录（默认）、dsh-storage=DSH 根目录 storages 下的 meow-memory、plugin-root=插件本体根目录下的 storage；或传一个绝对路径。不传=只查看当前状态，不做任何修改。
 - memory_home.out.note: 切换/查看结果：当前或新的目录位置、搬移的文件数、旧目录的处置提示。
+
+### memory_audit
+
+- memory_audit.description: 记忆体检（只读，不改动任何记忆）。返回三组线索：跨层近似重复对（同一条内容既记成 fact 又记成 lesson 之类）、冷条目（从未被命中过、更新距今很久、importance 低的条目，是最可能「占着地方没用」的一批）、已归档条目（归档不是删除，可用 memory_restore 复活）。用户问「记忆库是不是该清理了/有没有重复/哪些没用」时调用，先把报告摆给用户圈定，不要自作主张归档。
+- memory_audit.param.min_age_days: 冷条目的最小年龄（天，默认 90）：只列更新距今 ≥ 这么多天的。
+- memory_audit.param.max_importance: 冷条目的最大重要性（默认 2）：只列 importance ≤ 该值的；重要的老条目不会被列进冷条目。
+- memory_audit.param.limit: 每组最多列多少条（默认 20，上限 100）。
+- memory_audit.out.note: 本次体检的口径说明：活库规模、冷条目阈值、重复判定阈值。
+
+### memory_restore
+
+- memory_restore.description: 把已归档（archived）或已完结（stale）的记忆复活为 active，让它重新参与检索与注入。用于误归档、或某条旧记忆后来又被证明有用。归档条目不会自动复活（整理轮只处理 active），所以这是唯一的人工恢复通道。
+- memory_restore.param.id: 记忆 id（memory_audit 报告或 memory_search status="archived" 结果里给出的 id；短 id 撞车会报错要求完整 id）。
+- memory_restore.out.changed: 是否真的改了状态（本来就 active 时 false，幂等）。
 
 ### privacy
 

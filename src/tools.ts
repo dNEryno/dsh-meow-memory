@@ -39,7 +39,7 @@ function privacySuffix(privacy: boolean): string {
 }
 /** 框架词/报错文案（labels.md）：与工具描述同源，随语言包走。 */
 const L = (key: string, params?: Record<string, string>): string => fillTemplate(keyedValue('labels', key), params)
-import { buildProjectSectionText, markProjectQueried, markWritten, readSeen, markAccessed, markSearched, setCurrentProject } from './inject.js'
+import { buildProjectSectionText, markProjectQueried, markWritten, readSeen, markAccessed, markSearched, setCurrentProject, readArchiveReceipt, setArchiveReceipt } from './inject.js'
 
 export type { Level }
 
@@ -208,6 +208,11 @@ export function similarity(a: string, b: string): number {
 
 const DEDUP_THRESHOLD = 0.8
 
+/** 归档护栏阈值：importance 达到这个数的条目要归档，必须指名 successor_id。
+ *  依据用户 2026-12-06 的原话「我好不容易攒的记忆你找不回来那不浪费了吗」——
+ *  实测 680 条归档里 85% 没有后继条目，且归档后检索层直接滤掉、永不复活。 */
+const ARCHIVE_GUARD_IMPORTANCE = 3
+
 // ── editHistory_infoFrom（建议三：编辑史/出处审计列）────────────────────────────
 // #117 诊断标志：事件流不可读时每进程只响一次（console.warn + edit-diag.log）。
 let editDiagLogged = false
@@ -316,7 +321,7 @@ function editContextOf(exec: ToolRunContext, workspace: string, dir: string): { 
 }
 
 /** 事件串：场景-动作-会话短id-位置。 */
-function editEventOf(ctx: NonNullable<ReturnType<typeof editContextOf>>, action: 'remember' | 'update' | 'archive' | 'stale'): string {
+function editEventOf(ctx: NonNullable<ReturnType<typeof editContextOf>>, action: 'remember' | 'update' | 'archive' | 'stale' | 'restore'): string {
   const loc = ctx.fromTurn !== null ? `turnRange(${ctx.fromTurn},${ctx.turn})` : `turn(${ctx.turn})`
   return `${ctx.scenario}-${action}-${ctx.shortId}-${loc}`
 }
@@ -1022,6 +1027,7 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
           ],
           description: T('memory_update.param.keywords'),
         },
+        successor_id: { type: 'string', description: T('memory_update.param.successor_id') },
       },
     },
     output: {
@@ -1042,7 +1048,7 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
     },
     async execute(args: unknown, exec: ToolRunContext) {
       refuseOrThrow('write', exec)
-      const parsed = args as { id?: unknown; content?: unknown; status?: unknown; importance?: unknown; goal?: unknown; project?: unknown; keywords?: unknown }
+      const parsed = args as { id?: unknown; content?: unknown; status?: unknown; importance?: unknown; goal?: unknown; project?: unknown; keywords?: unknown; successor_id?: unknown }
       const id = typeof parsed.id === 'string' ? parsed.id.trim() : ''
       if (!id) throw new Error('memory_update: id 不能为空')
       const workspace = workspaceOf(exec)
@@ -1080,6 +1086,29 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
       }
       // editHistory（建议三）：patch 非空才追加事件；动作=status 变更（archive/stale）
       // 或字段 patch（update），由 patch 内容判定；空 patch（"不更新"语义）无事件。
+      // 归档护栏（用户 2026-12-06：「我好不容易攒的记忆你找不回来那不浪费了吗」）：
+      // 归档 = 立刻从检索与注入里消失，而整理轮只处理 active → 永不自动复活。重要条目
+      // 归档必须指名接班人，否则宁可留着。判据用改后的 importance（本次一并调低就按低的算）。
+      if (patch.status === 'archived') {
+        const effectiveImportance = patch.importance ?? found.row.importance
+        if (effectiveImportance >= ARCHIVE_GUARD_IMPORTANCE) {
+          const successorRaw = typeof parsed.successor_id === 'string' ? parsed.successor_id.trim() : ''
+          if (!successorRaw) {
+            throw new Error(`memory_update: 重要条目（importance=${effectiveImportance}）归档必须给 successor_id——指向取代它的那条新记忆；没有接班人就不要归档，改内容让它继续可用`)
+          }
+          const successors = db.findByIdAll(successorRaw)
+          if (successors.length > 1) {
+            const list = successors.map((m) => `${m.level}:${m.row.id}`).join('；')
+            throw new Error(`memory_update: successor_id "${successorRaw}" 命中 ${successors.length} 条（${list}），请改用完整 id`)
+          }
+          const successor = successors[0]
+          if (!successor) throw new Error(`memory_update: successor_id "${successorRaw}" 不存在——接班人必须是库里真实存在的一条记忆`)
+          if (successor.row.id === found.row.id) throw new Error('memory_update: successor_id 不能指向自己')
+          if (successor.row.status !== 'active') {
+            throw new Error(`memory_update: successor_id "${successor.row.id}" 当前状态是 ${successor.row.status}，接班人必须是 active`)
+          }
+        }
+      }
       const editCtx = editContextOf(exec, workspace, dir)
       if (editCtx && Object.keys(patch).length > 0) {
         const action = patch.status === 'archived' ? 'archive' : patch.status === 'stale' ? 'stale' : 'update'
@@ -1090,6 +1119,17 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
       const ok = Object.keys(patch).length > 0 ? db.update(found.level, found.row.id, patch) : true
       // 写痕迹（v0.23.0）：实际落库（patch 非空且 update 成功）才记——空 patch 无字段变化不算写。
       if (ok && Object.keys(patch).length > 0) markWritten(workspace, sessionId ?? 'unknown', [found.row.id], dir)
+      // ③ 归档回执（2026-12-06）：归档是不可逆的静默操作，攒一条计数，下一条含真实用户
+      // 消息的注入里报「本次归档 N 条（其中重要 M 条）」——用户才知道被收走了多少。
+      if (ok && patch.status === 'archived' && sessionId !== null) {
+        const prev = readArchiveReceipt(workspace, sessionId, dir)
+        const effectiveImportance = patch.importance ?? found.row.importance
+        setArchiveReceipt(workspace, sessionId, {
+          archived: (prev?.archived ?? 0) + 1,
+          important: (prev?.important ?? 0) + (effectiveImportance >= ARCHIVE_GUARD_IMPORTANCE ? 1 : 0),
+          at: Date.now(),
+        }, dir)
+      }
       return { ok, id: found.row.id, level: found.level }
     },
     presentCall(args: unknown): { card: 'generic'; title: string; kind: 'write' } {
@@ -1157,6 +1197,307 @@ function projectTool(dir: string): ToolDefinition {
     presentCall(args: unknown): { card: 'generic'; title: string; kind: 'read' } {
       const parsed = args as { project?: unknown }
       return { card: 'generic', title: `memory_project: ${String(parsed.project ?? '').slice(0, 24)}`, kind: 'read' }
+    },
+  }
+}
+
+/**
+ * memory_audit（用户拍板 2026-12-06）：只读「记忆体检」。
+ * 输出三组线索，供用户圈定后再动手：
+ * - duplicates：跨层近似重复对（同文既记 fact 又记 lesson / project 之类）；
+ * - cold：从未命中 + 够老 + importance≤2 的冷条目（是最可能的「占位记忆」）；
+ * - archived：已归档条目（归档≠删除，可用 memory_restore 复活）。
+ * 铁律：本工具绝不写库。测试用「前后逐行序列化必须逐字节一致」守住这条。
+ * 归档条目单列、不进 cold——否则用户会把「已经收起来的东西」再归档一次。
+ */
+function auditTool(dir: string): ToolDefinition {
+  return {
+    name: 'memory_audit',
+    description: T('memory_audit.description'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        min_age_days: { type: 'integer', description: T('memory_audit.param.min_age_days') },
+        max_importance: { type: 'integer', description: T('memory_audit.param.max_importance') },
+        limit: { type: 'integer', description: T('memory_audit.param.limit') },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['note', 'counts', 'duplicates', 'cold', 'archived'],
+        properties: {
+          note: { type: 'string', description: T('memory_audit.out.note') },
+          counts: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['duplicates', 'cold', 'archived'],
+            properties: {
+              duplicates: { type: 'integer' },
+              cold: { type: 'integer' },
+              archived: { type: 'integer' },
+            },
+          },
+          duplicates: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['idA', 'levelA', 'idB', 'levelB', 'similarity', 'preview'],
+              properties: {
+                idA: { type: 'string' },
+                levelA: { type: 'string' },
+                idB: { type: 'string' },
+                levelB: { type: 'string' },
+                similarity: { type: 'number' },
+                preview: { type: 'string' },
+              },
+            },
+          },
+          cold: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['id', 'level', 'importance', 'title', 'updated_at', 'preview'],
+              properties: {
+                id: { type: 'string' },
+                level: { type: 'string' },
+                importance: { type: 'integer' },
+                title: { type: 'string' },
+                updated_at: { type: 'string' },
+                preview: { type: 'string' },
+              },
+            },
+          },
+          archived: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['id', 'level', 'title', 'updated_at', 'preview'],
+              properties: {
+                id: { type: 'string' },
+                level: { type: 'string' },
+                title: { type: 'string' },
+                updated_at: { type: 'string' },
+                preview: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+      render: (_args, value) => {
+        const v = value as {
+          note?: string
+          duplicates?: Array<{ idA: string; levelA: string; idB: string; levelB: string; similarity: number; preview: string }>
+          cold?: Array<{ id: string; level: string; importance: number; updated_at: string; preview: string }>
+          archived?: Array<{ id: string; level: string; updated_at: string; preview: string }>
+        }
+        const lines: string[] = [String(v.note ?? '')]
+        if ((v.duplicates ?? []).length > 0) {
+          lines.push('', `重复线索 ${(v.duplicates ?? []).length} 组：`)
+          for (const d of v.duplicates ?? []) {
+            lines.push(`  ${d.levelA}:${d.idA}  ≈  ${d.levelB}:${d.idB}  相似度=${(Math.round(d.similarity * 100) / 100)}  ${d.preview}`)
+          }
+        }
+        if ((v.cold ?? []).length > 0) {
+          lines.push('', `冷条目 ${(v.cold ?? []).length} 条（从未命中、够老、importance 低）：`)
+          for (const c of v.cold ?? []) lines.push(`  ${c.level}:${c.id}  importance=${c.importance}  更新于 ${c.updated_at}  ${c.preview}`)
+        }
+        if ((v.archived ?? []).length > 0) {
+          lines.push('', `已归档 ${(v.archived ?? []).length} 条（归档不是删除，memory_restore 可复活）：`)
+          for (const a of v.archived ?? []) lines.push(`  ${a.level}:${a.id}  归档于 ${a.updated_at}  ${a.preview}`)
+        }
+        lines.push('', '本报告只读，未改动任何记忆。要复活某条：memory_restore(id)；要作废某条：memory_update(status="archived")。')
+        return [{ type: 'text' as const, text: lines.join('\n') }]
+      },
+    },
+    async execute(args: unknown, exec: ToolRunContext) {
+      refuseOrThrow('read', exec)
+      const parsed = args as { min_age_days?: unknown; max_importance?: unknown; limit?: unknown }
+      const minAgeDays = Math.max(0, Math.round(coerceNumber(parsed.min_age_days) ?? 90))
+      const maxImportance = Math.min(4, Math.max(1, Math.round(coerceNumber(parsed.max_importance) ?? 2)))
+      const limit = Math.min(100, Math.max(1, Math.round(coerceNumber(parsed.limit) ?? 20)))
+      const workspace = workspaceOf(exec)
+      if (!workspace) throw new Error('memory_audit: 无法确定工作区（会话无 cwd）——记忆工具需在有工作区 cwd 的会话内调用，外部/无会话调用链不受支持（#94）')
+      const db = getDb(workspace, dir)
+      const now = Date.now()
+      const head = (s: string): string => (s.length > 60 ? `${s.slice(0, 60)}…` : s)
+
+      // ── 归档条目（单列，不进 cold）──
+      const archived: Array<{ id: string; level: string; title: string; updated_at: string; preview: string }> = []
+      for (const level of LEVELS) {
+        for (const row of db.list(level, { status: 'archived' })) {
+          if (archived.length >= limit) break
+          archived.push({ id: row.id, level, title: row.title ?? '', updated_at: relativeTime(row.updated_at), preview: head(row.content) })
+        }
+      }
+
+      // ── 冷条目：从未命中（hit_count=0）+ 够老（updated_at 距今 ≥ minAgeDays）+ importance ≤ maxImportance ──
+      const coldCutoff = now - minAgeDays * 86_400_000
+      const coldRows: Array<{ level: Level; row: MemoryRow }> = []
+      for (const level of LEVELS) {
+        for (const row of db.list(level, { status: 'active' })) {
+          if (row.hit_count !== 0) continue
+          if (row.importance > maxImportance) continue
+          if (row.updated_at > coldCutoff) continue
+          coldRows.push({ level, row })
+        }
+      }
+      const cold = coldRows
+        .sort((a, b) => a.row.updated_at - b.row.updated_at)
+        .slice(0, limit)
+        .map(({ level, row }) => ({
+          id: row.id,
+          level,
+          importance: row.importance,
+          title: row.title ?? '',
+          updated_at: relativeTime(row.updated_at),
+          preview: head(row.content),
+        }))
+
+      // ── 跨层重复：倒排分桶（跳过高频词，避免 O(n²) 全比），再逐对算 bigram Jaccard ──
+      const candidates: Array<{ id: string; level: Level; content: string }> = []
+      for (const level of LEVELS) {
+        for (const row of db.list(level, { status: 'active' })) {
+          if (row.content.trim().length < 8) continue
+          candidates.push({ id: row.id, level, content: row.content })
+        }
+      }
+      const df = new Map<string, number>()
+      const toksOf = new Map<string, string[]>()
+      for (const c of candidates) {
+        const toks = [...new Set(tokenize(c.content))]
+        toksOf.set(`${c.level}:${c.id}`, toks)
+        for (const t of toks) df.set(t, (df.get(t) ?? 0) + 1)
+      }
+      const stop = new Set<string>()
+      const dfCap = Math.max(20, Math.floor(candidates.length * 0.05))
+      for (const [t, n] of df) if (n > dfCap) stop.add(t)
+      const buckets = new Map<string, string[]>()
+      for (const c of candidates) {
+        for (const t of toksOf.get(`${c.level}:${c.id}`) ?? []) {
+          if (stop.has(t)) continue
+          const list = buckets.get(t)
+          if (list === undefined) buckets.set(t, [`${c.level}:${c.id}`])
+          else list.push(`${c.level}:${c.id}`)
+        }
+      }
+      const byKey = new Map(candidates.map((c) => [`${c.level}:${c.id}`, c]))
+      const pairs = new Map<string, { a: typeof candidates[number]; b: typeof candidates[number]; score: number }>()
+      let budget = 200_000
+      for (const members of buckets.values()) {
+        if (members.length < 2) continue
+        for (let i = 0; i < members.length && budget > 0; i++) {
+          for (let j = i + 1; j < members.length && budget > 0; j++) {
+            budget--
+            const a = byKey.get(members[i])
+            const b = byKey.get(members[j])
+            if (a === undefined || b === undefined) continue
+            const key = a.id < b.id ? `${a.level}:${a.id}|${b.level}:${b.id}` : `${b.level}:${b.id}|${a.level}:${a.id}`
+            if (pairs.has(key)) continue
+            if (a.content === b.content) {
+              pairs.set(key, { a, b, score: 1 })
+              continue
+            }
+            const score = similarity(a.content, b.content)
+            if (score >= DEDUP_THRESHOLD) pairs.set(key, { a, b, score })
+          }
+        }
+      }
+      const duplicates = [...pairs.values()]
+        .sort((x, y) => y.score - x.score)
+        .slice(0, limit)
+        .map(({ a, b, score }) => ({
+          idA: a.id,
+          levelA: a.level,
+          idB: b.id,
+          levelB: b.level,
+          similarity: Math.round(score * 1000) / 1000,
+          preview: head(a.content),
+        }))
+
+      const note = [
+        `记忆体检（只读）：活库 ${db.activeSearchableCount()} 条可检索条目；`,
+        `冷条目阈值=从未命中 + 更新距今≥${minAgeDays} 天 + importance≤${maxImportance}；`,
+        `重复判定阈值=bigram 相似度≥${DEDUP_THRESHOLD}；单组最多列 ${limit} 条。`,
+      ].join('')
+      return { note, counts: { duplicates: duplicates.length, cold: cold.length, archived: archived.length }, duplicates, cold, archived }
+    },
+    presentCall(): { card: 'generic'; title: string; kind: 'read' } {
+      return { card: 'generic', title: 'memory_audit: 记忆体检（只读）', kind: 'read' }
+    },
+  }
+}
+
+/**
+ * memory_restore（用户拍板 2026-12-06）：把归档/过时条目复活成 active。
+ * 存在的理由：归档 = 从检索里消失且永不自动复活（dream 只取 active），
+ * 误归档等于永久失忆；本工具给一条可逆路径。
+ * 写路径必须 findByIdAll 歧义拒绝（#62/#123），绝不猜。
+ */
+function restoreTool(dir: string): ToolDefinition {
+  return {
+    name: 'memory_restore',
+    description: T('memory_restore.description'),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: T('memory_restore.param.id') },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'id', 'level', 'previous_status', 'changed'],
+        properties: {
+          ok: { type: 'boolean' },
+          id: { type: 'string' },
+          level: { type: 'string' },
+          previous_status: { type: 'string' },
+          changed: { type: 'boolean' },
+        },
+      },
+      render: (_args, value) => {
+        const v = value as { ok?: boolean; id?: string; level?: string; previous_status?: string; changed?: boolean }
+        if (v.ok !== true) return [{ type: 'text' as const, text: `未复活：找不到记忆 ${String(v.id ?? '')}。` }]
+        if (v.changed !== true) return [{ type: 'text' as const, text: `本条已是 active（${String(v.level ?? '')} ${String(v.id ?? '')}），无需复活。` }]
+        return [{ type: 'text' as const, text: `已复活（${String(v.level ?? '')} ${String(v.id ?? '')}）：${String(v.previous_status ?? '')} → active，重新参与检索与注入。` }]
+      },
+    },
+    async execute(args: unknown, exec: ToolRunContext) {
+      refuseOrThrow('write', exec)
+      const parsed = args as { id?: unknown }
+      const id = typeof parsed.id === 'string' ? parsed.id.trim() : ''
+      if (!id) throw new Error('memory_restore: id 不能为空')
+      const workspace = workspaceOf(exec)
+      if (!workspace) throw new Error('memory_restore: 无法确定工作区（会话无 cwd）——记忆工具需在有工作区 cwd 的会话内调用，外部/无会话调用链不受支持（#94）')
+      const db = getDb(workspace, dir)
+      const matches = db.findByIdAll(id)
+      if (matches.length > 1) {
+        const list = matches.map((m) => `${m.level}:${m.row.id} ${m.row.title || m.row.content.slice(0, 40)}`).join('；')
+        throw new Error(`memory_restore: 短 id "${id}" 命中 ${matches.length} 条（${list}），请改用完整 id`)
+      }
+      const found = matches[0]
+      if (!found) return { ok: false, id, level: '', previous_status: '', changed: false }
+      const previous = found.row.status
+      if (previous === 'active') return { ok: true, id: found.row.id, level: found.level, previous_status: previous, changed: false }
+      const patch: MemoryPatch = { status: 'active' }
+      const editCtx = editContextOf(exec, workspace, dir)
+      if (editCtx) patch.editHistory = appendEditEvent(found.row.editHistory_infoFrom, editEventOf(editCtx, 'restore'))
+      const ok = db.update(found.level, found.row.id, patch)
+      if (ok) markWritten(workspace, sessionIdOf(exec) ?? 'unknown', [found.row.id], dir)
+      return { ok, id: found.row.id, level: found.level, previous_status: previous, changed: ok }
+    },
+    presentCall(args: unknown): { card: 'generic'; title: string; kind: 'write' } {
+      const parsed = args as { id?: unknown }
+      return { card: 'generic', title: `memory_restore: ${String(parsed.id ?? '').slice(0, 12)}`, kind: 'write' }
     },
   }
 }
@@ -1246,6 +1587,8 @@ export function registerMemoryTools(
   }))
   register(findSimilarTool(dir))
   register(readTool(dir))
+  register(auditTool(dir))
+  register(restoreTool(dir))
   register(updateTool(dir, opts.privacy === true))
   register(projectTool(dir))
   register(homeTool())

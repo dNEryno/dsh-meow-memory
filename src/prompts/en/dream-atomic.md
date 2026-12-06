@@ -23,7 +23,8 @@ The first turn injects only: soul (the AI itself) / user (the user's preferences
 14. [Archive exemption] project entries with the decisions subcategory, rules-level entries, and long-lived conclusions among facts/lessons: **without successor evidence (not superseded, overturned, or merged by a newer entry) they are NOT archived**, even if they look old — the criterion for archiving is "is there a successor fact", not "does the content look stale". Archive as usual only when any of these holds: a newer same-topic entry has superseded it; the text carries an explicit time frame ("currently", "as of X", "for now"); or the user explicitly overturned it.
 
 Notes:
-Important: go through them one by one, and archive or fix memories that are out of date or that mislead you — prefer archiving.
+Important: go through them one by one. **Fix what can be fixed** — rewrite the content so it stays usable; archive only what truly must be voided. Fixing beats archiving: archiving removes the entry from retrieval and injection immediately, and it never comes back on its own (dream rounds only touch active rows), so years of accumulated memory become unsearchable the moment it is archived.
+When archiving an entry with importance>=3 you **must** pass successor_id pointing at the newer memory that supersedes it (the tool checks that the successor exists, is active, and is not the entry itself); with no successor, do not archive — better to keep it than to make it vanish.
 For a memory you consider very important, if you are unsure what the truth is, go read the project's files and check. Only for memories that really matter.
 When you are finished, reply directly; the first line of the reply must contain the group marker {groupMarker} verbatim (copy it character for character, no changes), followed by "this group is consolidated" and the summary from the second line on. Call no other tools.
 
