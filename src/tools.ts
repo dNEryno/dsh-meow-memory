@@ -617,6 +617,16 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
     const value = reco.semanticMinScore?.()
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0.45
   }
+  // 精排也走活配置；模型没配好时 rerankAvailable() 为 false，直接跳过（不加载第二套模型）。
+  const rerankOn = (): boolean => reco.rerankRecall?.() === true
+  const rerankTopOf = (): number => {
+    const value = reco.rerankTopN?.()
+    return typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.min(50, Math.round(value)) : 8
+  }
+  const rerankMinOf = (): number => {
+    const value = reco.rerankMinScore?.()
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0.5
+  }
   return {
     name: 'memory_search',
     description: T('memory_search.description'),
@@ -672,6 +682,7 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
                     rrf: { type: 'number' },
                     decay: { type: 'number' },
                     semantic: { type: 'number' },
+                    rerank: { type: 'number', description: T('memory_search.out.hits.explain.rerank') },
                   },
                 },
               },
@@ -699,7 +710,9 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
             const route = ex.rrf === undefined ? '' : ` route(bm25/prf/heat)=${String(ex.routeBm25 ?? 0)}/${String(ex.routePrf ?? 0)}/${String(ex.routeHeat ?? 0)} rrf=${String(Math.round((ex.rrf ?? 0) * 1000) / 1000)} decay=${String(Math.round((ex.decay ?? 1) * 1000) / 1000)}`
             const semValue = (ex as { semantic?: number }).semantic
             const sem = semValue === undefined ? '' : ` semantic=${String(Math.round(semValue * 1000) / 1000)}`
-            lines.push(`  bm25=${String(ex.bm25 ?? 0)} importance=${String(ex.importance ?? 0)} recencyWeight=${String(ex.recencyWeight ?? 1)} status=${String(ex.status ?? 'active')} score=${String(h.score ?? 0)}${route}${sem}`)
+            const rrValue = (ex as { rerank?: number }).rerank
+            const rr = rrValue === undefined ? '' : ` rerank=${String(Math.round(rrValue * 1000) / 1000)}`
+            lines.push(`  bm25=${String(ex.bm25 ?? 0)} importance=${String(ex.importance ?? 0)} recencyWeight=${String(ex.recencyWeight ?? 1)} status=${String(ex.status ?? 'active')} score=${String(h.score ?? 0)}${route}${sem}${rr}`)
           }
         }
         return lines.map((t) => ({ type: 'text' as const, text: t }))
@@ -794,6 +807,43 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
           console.error('[meow-memory] 语义召回失败，本次退化为纯词法检索：', semanticState)
         }
       }
+      // 精排（rerank）：余弦/Bm25 只能判「整体像不像」，判不了「这段话到底有没有回答
+      // 这个问题」——实测余弦前 4 名差距常只有 0.01~0.12，跑偏的 top1 与正确的差
+      // 两三名。交叉编码把（问题 × 候选）成对喂进 reranker 再打分，实测前 3 名差距
+      // 拉开到 0.1~0.59，跑偏条目被挤下去。
+      // 只重排前 rerankTopN 条，且**只调顺序不删条目**：精排也会错，删了就彻底没了。
+      let rerankState: string | undefined
+      if (rerankOn() && semIndex !== undefined && semIndex.rerankAvailable() && ranked.length > 0) {
+        try {
+          const head = ranked.slice(0, rerankTopOf())
+          const passages = head.map((h) => {
+            const row = byId.get(h.id)
+            const kw = (row?.keywords ?? []).join(' ')
+            // 精排看的是「这段正文能不能回答问题」，关键词是人写的摘要，一并给上。
+            return [h.title ?? '', kw, h.content].filter((s) => s.trim().length > 0).join('\n')
+          })
+          const scores = await semIndex.rerank(query, passages)
+          if (scores === undefined) {
+            rerankState = 'unavailable'
+          } else {
+            // 置信分 ≥ 门槛的排前面（内部按分数降序），其余保持原融合顺序整体后移。
+            const confident: RankedHit[] = []
+            const rest: RankedHit[] = []
+            head.forEach((hit, index) => {
+              const score = scores[index] ?? 0
+              hit.explain = { ...(hit.explain ?? { bm25: 0, importance: 0, recencyWeight: 1, score: 0 }), rerank: Math.round(score * 1000) / 1000 }
+              if (score >= rerankMinOf()) confident.push(hit)
+              else rest.push(hit)
+            })
+            confident.sort((a, b) => (b.explain?.rerank ?? 0) - (a.explain?.rerank ?? 0))
+            ranked = [...confident, ...rest, ...ranked.slice(head.length)]
+            rerankState = `ok/${head.length}`
+          }
+        } catch (error) {
+          rerankState = `error:${error instanceof Error ? error.message : String(error)}`
+          console.error('[meow-memory] 精排失败，本次保留融合顺序：', rerankState)
+        }
+      }
       const blindCount = Math.min(5, k)
       const blind = ranked.slice(0, blindCount)
       const fresh: RankedHit[] = []
@@ -817,7 +867,11 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
       // 语义召回开着却没跑成时，把状态直接写在返回里——否则只能靠翻日志猜
       // （logger.warn 不落盘，#202 因此白查两轮）。
       const semanticBroken = semanticState !== undefined && !semanticState.startsWith('ok/') && semanticState !== 'ready'
-      const note = explain && semanticBroken ? `${baseNote}（语义召回未生效：${semanticState}；本次仅有词法+热度排名）` : baseNote
+      const rerankBroken = rerankState !== undefined && !rerankState.startsWith('ok/')
+      const brokenParts: string[] = []
+      if (semanticBroken) brokenParts.push(`语义召回未生效：${semanticState}`)
+      if (rerankBroken) brokenParts.push(`精排未生效：${rerankState}`)
+      const note = explain && brokenParts.length > 0 ? `${baseNote}（${brokenParts.join('；')}；本次排序仅含已生效的那几路）` : baseNote
       return {
         note,
         hits: reordered.map((h) => {
@@ -852,6 +906,8 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
                         }),
                     // 语义路余弦分（语义召回关闭时不产出）。
                     ...(h.explain?.semantic === undefined ? {} : { semantic: h.explain.semantic }),
+                    // 精排置信度（精排关闭/不可用时不产出）。
+                    ...(h.explain?.rerank === undefined ? {} : { rerank: h.explain.rerank }),
                   },
                 }
               : {}),
@@ -1925,6 +1981,12 @@ export interface RecallOptions {
   semanticMinScore?: () => number
   /** 语义索引实例（按工作区懒创建；未就绪/失败返回 undefined → 退化纯词法）。 */
   semanticIndex?: (workspace: string) => SemanticIndex | undefined
+  /** 交叉编码精排开关（活配置 getter）：开则对融合结果前 N 条逐条判「有没有回答问题」。 */
+  rerankRecall?: () => boolean
+  /** 精排只看前 N 条（活配置 getter）。 */
+  rerankTopN?: () => number
+  /** 精排置信门槛（活配置 getter）：低于它的候选排到置信候选之后。 */
+  rerankMinScore?: () => number
 }
 
 export function registerMemoryTools(
@@ -1943,6 +2005,9 @@ export function registerMemoryTools(
     semanticRecall: opts.semanticRecall,
     semanticMinScore: opts.semanticMinScore,
     semanticIndex: opts.semanticIndex,
+    rerankRecall: opts.rerankRecall,
+    rerankTopN: opts.rerankTopN,
+    rerankMinScore: opts.rerankMinScore,
   }))
   register(findSimilarTool(dir, {
     semanticRecall: opts.semanticRecall,

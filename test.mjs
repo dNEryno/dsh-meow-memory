@@ -4064,6 +4064,107 @@ rmSync(wsNoDb, { recursive: true, force: true })
   try { rmSync(wsP, { recursive: true, force: true }) } catch {}
 }
 
+// ── 交叉精排（#rerank）：余弦跑偏时靠 reranker 把「真对口」顶到第一 ───────────
+{
+  const wsR = mkdtempSync(join(tmpdir(), 'mm-rerank-'))
+  const dbR = new MemoryDb(memoryDbPath(wsR))
+  const modR = await import('./lib/index.js')
+  const execR = (sid = 's-rr') => ({ agent: { session: { header: { cwd: wsR, id: sid } } } })
+
+  // 词法/余弦都觉得「角色变脆」那条最像，实际它没回答「插件调用有没有问题」——
+  // 正是精排要纠正的跑偏。
+  const offTarget = dbR.insert({ level: 'lesson', content: '判断某次改动是不是真的让角色变脆：先看伤害数字再复现', project: 'dsh', importance: 3, keywords: ['插件', '调用'] })
+  const realAnswer = dbR.insert({ level: 'lesson', content: '插件越装越多，问有它没它作用大不大，不大就卸掉', project: 'dsh', importance: 3, keywords: ['插件', '卸载'] })
+  dbR.insert({ level: 'fact', content: '无关填充：冷却像素曲线的满值是 255 秒', project: 'dsh', importance: 1, keywords: ['像素'] })
+
+  const makeIndex = (rerankImpl, available = true) => ({
+    ensureIndexed: async () => ({ encoded: 0, pending: 0 }),
+    embedQuery: async () => Float32Array.from([1, 0]),
+    embedRaw: async () => Float32Array.from([1, 0]),
+    // 余弦：跑偏那条最高，真答案第二
+    search: () => [{ id: offTarget.id, score: 0.72 }, { id: realAnswer.id, score: 0.70 }],
+    vectorOf: () => undefined,
+    rerankAvailable: () => available,
+    rerank: rerankImpl,
+    size: () => 0,
+    dispose: () => {},
+    model: 'fake',
+    rerankModel: 'fake-reranker',
+  })
+
+  // 精排：真答案 0.93，跑偏那条 0.12（判它没回答问题）
+  const rrIndex = makeIndex(async (q, passages) => passages.map((p) => (String(p).includes('不大就卸') ? 0.93 : 0.12)))
+  const regRR = []
+  modR.registerMemoryTools((t) => regRR.push(t), '.dsh-meow', {
+    semanticRecall: () => true,
+    semanticIndex: () => rrIndex,
+    rerankRecall: () => true,
+  })
+  const byRR = Object.fromEntries(regRR.map((t) => [t.name, t]))
+  // 注意：memory_search 的最终输出按 updated_at 旧→新重排（既有设计），所以「精排改变
+  // 排名」只能从「哪一条被 k 截进来」观察——用 k=1 看它选了谁。
+  const rrTop1 = await byRR.memory_search.execute({ query: '插件调用还有没有问题', k: 1, explain: true }, execR('s-rr-top1'))
+  check('rerank: 余弦跑偏时精排把真答案选进结果', String(rrTop1.hits?.[0]?.id) === String(realAnswer.id), JSON.stringify(rrTop1.hits?.map((h) => h.id)))
+  const rrRes = await byRR.memory_search.execute({ query: '插件调用还有没有问题', k: 10, explain: true }, execR())
+  check('rerank: 只调顺序不删条目（低置信的仍在）', (rrRes.hits ?? []).some((h) => String(h.id) === String(offTarget.id)), JSON.stringify(rrRes.hits?.map((h) => h.id)))
+  const rrScoreOf = (id) => rrRes.hits.find((h) => String(h.id) === String(id))?.explain?.rerank
+  check('rerank: 真答案的 rerank 分高于跑偏条目', typeof rrScoreOf(realAnswer.id) === 'number' && typeof rrScoreOf(offTarget.id) === 'number' && rrScoreOf(realAnswer.id) > rrScoreOf(offTarget.id), `${String(rrScoreOf(realAnswer.id))} vs ${String(rrScoreOf(offTarget.id))}`)
+  check('rerank: explain 里带 rerank 分', rrRes.hits.every((h) => typeof h.explain?.rerank === 'number'), JSON.stringify(rrRes.hits?.map((h) => h.explain?.rerank)))
+  const rrRender = byRR.memory_search.output.render({ query: 'x', explain: true }, rrRes).map((r) => r.text).join('\n')
+  check('rerank: 精排分进 render（模型看得见）', /rerank=0\.9\d/.test(rrRender) && /rerank=0\.1\d/.test(rrRender), rrRender)
+
+  // 精排关着：不产出 rerank 字段，顺序保持余弦序
+  const regOffR = []
+  modR.registerMemoryTools((t) => regOffR.push(t), '.dsh-meow', { semanticRecall: () => true, semanticIndex: () => rrIndex })
+  const byOffR = Object.fromEntries(regOffR.map((t) => [t.name, t]))
+  const offRes = await byOffR.memory_search.execute({ query: '插件调用还有没有问题', k: 3, explain: true }, execR('s-rr-off'))
+  check('rerank: 关着时不产出 rerank 字段', offRes.hits.every((h) => h.explain?.rerank === undefined), JSON.stringify(offRes.hits?.map((h) => h.explain?.rerank)))
+  check('rerank: 关着时保持余弦序', String(offRes.hits?.[0]?.id) === String(offTarget.id), JSON.stringify(offRes.hits?.map((h) => h.id)))
+
+  // 模型不可用：rerankAvailable 为假 → 一次都不调，检索照常
+  let rrCalls = 0
+  const unavailIndex = makeIndex(async () => { rrCalls += 1; return [] }, false)
+  const regUR = []
+  modR.registerMemoryTools((t) => regUR.push(t), '.dsh-meow', {
+    semanticRecall: () => true,
+    semanticIndex: () => unavailIndex,
+    rerankRecall: () => true,
+  })
+  const byUR = Object.fromEntries(regUR.map((t) => [t.name, t]))
+  const unavailRes = await byUR.memory_search.execute({ query: '插件调用还有没有问题', k: 3 }, execR('s-rr-unavail'))
+  check('rerank: 模型不可用时不调用、检索照常返回', rrCalls === 0 && (unavailRes.hits?.length ?? 0) > 0, `calls=${rrCalls} hits=${unavailRes.hits?.length}`)
+
+  // 精排抛错：不阻塞检索，顺序退回融合序
+  const boomIndex = makeIndex(async () => { throw new Error('rerank boom') })
+  const regBR = []
+  modR.registerMemoryTools((t) => regBR.push(t), '.dsh-meow', {
+    semanticRecall: () => true,
+    semanticIndex: () => boomIndex,
+    rerankRecall: () => true,
+  })
+  const byBR = Object.fromEntries(regBR.map((t) => [t.name, t]))
+  const boomRes = await byBR.memory_search.execute({ query: '插件调用还有没有问题', k: 3, explain: true }, execR('s-rr-boom')).then((v) => v, () => null)
+  check('rerank: 精排失败不阻塞检索', boomRes !== null && (boomRes.hits?.length ?? 0) > 0, JSON.stringify(boomRes?.hits?.length))
+
+  // rerankTopN：只重排前 N 条（第 3 条不进精排）
+  let rrPassages = 0
+  const topIndex = makeIndex(async (q, passages) => { rrPassages = passages.length; return passages.map(() => 0.2) })
+  const regTR = []
+  modR.registerMemoryTools((t) => regTR.push(t), '.dsh-meow', {
+    semanticRecall: () => true,
+    semanticIndex: () => topIndex,
+    rerankRecall: () => true,
+    rerankTopN: () => 2,
+  })
+  const byTR = Object.fromEntries(regTR.map((t) => [t.name, t]))
+  await byTR.memory_search.execute({ query: '插件调用还有没有问题', k: 3 }, execR('s-rr-top'))
+  check('rerank: 只把前 rerankTopN 条送进精排', rrPassages === 2, String(rrPassages))
+
+  dbR.close()
+  closeAllDbs()
+  try { rmSync(wsR, { recursive: true, force: true }) } catch {}
+}
+
 // 信任门隔离收尾（#64）：env 装回、临时 home 清掉。
 if (savedTestEnvHome === undefined) delete process.env.MEOW_MEMORY_HOME
 else process.env.MEOW_MEMORY_HOME = savedTestEnvHome

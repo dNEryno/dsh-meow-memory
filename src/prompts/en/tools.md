@@ -33,6 +33,7 @@
 - memory_search.out.hits.updated_at: Memory timestamp (last update, in milliseconds).
 - memory_search.out.hits.explain: Raw BM25 keyword score (importance/recencyWeight/status are returned alongside in the same object).
 - memory_search.out.hits.explain.route: Hybrid recall rank per route (routeBm25 lexical / routePrf neighbour expansion / routeHeat usage heat; 0 = not recalled by that route) plus the fused rrf score and the smoothed decay weight; omitted while the switch is off.
+- memory_search.out.hits.explain.rerank: Rerank confidence 0..1 from a cross-encoder judging whether this passage actually answers the query. Cosine only compares overall direction, so topically close but unhelpful entries can outrank the real answer; a high rerank score marks the true match. Omitted when rerank is off or unavailable.
 
 ### memory_find_similar
 

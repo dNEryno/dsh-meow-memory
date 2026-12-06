@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.33.8：交叉编码精排（rerank）——余弦只能看「像不像」，精排才判「答没答」
+
+- **问题**：用户问「插件调用还有没有问题」，余弦召回的第一名是一条讲「角色变脆」的日志。原因是双编码器（bge-small）把问题与记忆各自压成一个向量再比余弦，只能判断「整体主题像不像」，判断不了「这段话到底有没有回答这个问题」。实测余弦前 4 名分差常常只有 0.009~0.119，跑偏的 top1 与正确答案只差两三名——这个量级不足以排序。
+- **改法**：召回+融合之后加一道交叉编码精排。把（问题 × 候选正文）成对喂进 `Xenova/bge-reranker-base`（本机已在 DSH 模型缓存里，266MB，量化版），模型直接输出 0~1 的相关度，再据此重排。
+- **只调顺序、不删条目**：精排分低于 `rerankMinScore`（默认 0.5）的候选不会消失，只是排到置信候选之后——精排也会错，删了就彻底没了。
+- **只在 memory_search 用，每轮自动注入不用**：注入链路每轮都跑，多等 1 秒不值；用户主动搜的时候，1 秒换准确度是划算的。
+- **只精排前 N 条**（`rerankTopN` 默认 8）：更靠后的条目本来也进不了结果，白花时间。
+- **新增 4 个配置**：`rerankRecall`（默认开）、`rerankModel`（默认 `Xenova/bge-reranker-base`）、`rerankTopN`（8）、`rerankMinScore`（0.5），全部走活配置 getter，设置页可改、无需重启。
+- **worker 扩展**：`semantic-worker.mjs` 增加 `rerank` 操作（`AutoTokenizer` + `AutoModelForSequenceClassification`，sigmoid 归一，批 8），embedding 与 reranker 各占一个 pipeline 槽位互不顶掉。
+- **失败一律降级**：模型目录缺失 / 加载失败 / 打分抛错 → 只 `console.error` + 60 秒冷却，检索保留原融合顺序照常返回；`rerankAvailable()` 为假时连一次都不调用（绝不静默拉起 266MB 模型）。
+- **可观测**：explain 增加 `rerank` 字段、render 行加 `rerank=0.xxx`（模型看得见）、`note` 里写明 `精排未生效：<原因>`。
+- **实测**：①真模型探针（`C:\36\tmp\rr-live.mjs`）——三 Passages 打分 `[0.004, 0.641, 0.00006]`，跑偏那条被压到 0.004；加载+打分 864ms。②20 对真实记忆双向打分（`C:\36\tmp\rr-dup-test.mjs`）——cos≥0.90 的 152 对里抽 20 对，18 对 rerank≈0.99~1.0（同一件事的不同记录），另有 2 对单侧骤降（0.98/0.428、0.753/0.089，方向性信息差）；对照组 cos 0.42~0.64 的不相关对，rerank 有 0.003~0.988 的极端分散，说明**精排判的是「有没有回答问题」，不是「是不是同一件事」，不能拿来当判重依据**。
+- **校验**：`node build.mjs` → `lib/index.js` 343107B / SHA256 前缀 `3BC256551AB62E6E`；`node test.mjs` **854 passed / 0 failed**（新增 10 条 rerank 断言）；`node tests/build-host-peers.mjs` PASS；`node scripts/check-lang.mjs` 三语对齐。
+- **备份**：`C:\36\tmp\meow-memory-backup-20261206-1500`（41 文件：lib + package.json + cordis.patch.yml）。
+
 ## 0.33.7：从 profile 拷贝装改为本地 link 依赖（彻底免疫官方更新覆盖）
 
 - **问题**：此前是把 `lib/` 拷进 `profiles/desktop/node_modules/meow-memory/`，依赖声明仍是 npm 的 `"meow-memory": "0.33.2"`。任何人点一次插件更新（或刷新依赖），官方包就会把整个 `lib/` 覆盖回去——语义召回、归档护栏、memory_audit/restore/merge 全没了，且不会有任何报错。

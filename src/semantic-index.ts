@@ -29,12 +29,18 @@ const BATCH = 32
 const DEFAULT_BUDGET_MS = 4000
 /** 子进程单次请求超时：模型首次加载 1~3s，给足余量。 */
 const REQUEST_TIMEOUT_MS = 30_000
+/** 精排时每条候选正文最多截到这么多字符：reranker 上限 512 token，截断省时间。 */
+const RERANK_PASSAGE_MAX = 600
 
 export interface SemanticIndexOptions {
   workerPath?: string
   modelDir: string
   model?: string
   cacheDir: string
+  /** 精排模型实体目录（bge-reranker-base）。缺省=不做精排。 */
+  rerankModelDir?: string
+  /** 精排模型名（仅用于诊断输出）。 */
+  rerankModel?: string
 }
 
 export interface SemanticDoc {
@@ -44,13 +50,20 @@ export interface SemanticDoc {
   keywords: string[]
 }
 
+/** worker 回包（embed 与 rerank 共用一条通道）。 */
+interface WorkerReply {
+  vectors: Float32Array[]
+  dim: number
+  scores?: number[]
+}
+
 /**
  * 子进程客户端：一次只允许一个在途请求（IPC 顺序天然串行），超时拒绝并重建。
  */
 class EmbedChild {
   private child: ReturnType<typeof fork> | null = null
   private sequence = 0
-  private pending = new Map<number, { resolve: (v: { vectors: Float32Array[]; dim: number }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>()
+  private pending = new Map<number, { resolve: (v: WorkerReply) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>()
   private readonly workerPath: string
 
   constructor(workerPath: string) {
@@ -71,14 +84,15 @@ class EmbedChild {
     // 表现为 Warning: Detected unsettled top-level await）。子进程由 dispose() 关闭。
     child.on('message', (value: unknown) => {
       if (this.child !== child) return
-      const message = value as { id?: number; ok?: boolean; vectors?: Float32Array[]; dim?: number; error?: string }
+      const message = value as { id?: number; ok?: boolean; vectors?: Float32Array[]; dim?: number; scores?: number[]; error?: string }
       if (message === null || typeof message !== 'object' || typeof message.id !== 'number') return
       const entry = this.pending.get(message.id)
       if (entry === undefined) return
       this.pending.delete(message.id)
       clearTimeout(entry.timer)
-      if (message.ok === true) entry.resolve({ vectors: message.vectors ?? [], dim: message.dim ?? 0 })
-      else entry.reject(new Error(message.error ?? 'embed worker failed'))
+      if (message.ok === true) {
+        entry.resolve({ vectors: message.vectors ?? [], dim: message.dim ?? 0, ...(message.scores === undefined ? {} : { scores: message.scores }) })
+      } else entry.reject(new Error(message.error ?? 'embed worker failed'))
     })
     const onGone = (): void => {
       if (this.child !== child) return
@@ -99,7 +113,16 @@ class EmbedChild {
     this.pending.clear()
   }
 
-  request(op: 'embed' | 'probe', texts: string[], modelDir: string, pooling: 'cls' | 'mean' | 'last_token'): Promise<{ vectors: Float32Array[]; dim: number }> {
+  request(op: 'embed' | 'probe', texts: string[], modelDir: string, pooling: 'cls' | 'mean' | 'last_token'): Promise<WorkerReply> {
+    return this.dispatch({ op, texts, modelDir, pooling })
+  }
+
+  /** 交叉编码精排：成对打分（问题↔候选），返回 0~1 相关度。 */
+  rerank(pairs: Array<{ query: string; passage: string }>, modelDir: string, batch?: number): Promise<WorkerReply> {
+    return this.dispatch({ op: 'rerank', pairs, modelDir, batch })
+  }
+
+  private dispatch(payload: Record<string, unknown>): Promise<WorkerReply> {
     return new Promise((resolve, reject) => {
       let child: ReturnType<typeof fork>
       try {
@@ -123,7 +146,7 @@ class EmbedChild {
       timer.unref?.()
       this.pending.set(id, { resolve, reject, timer })
       try {
-        child.send({ id, op, texts, modelDir, pooling })
+        child.send({ id, ...payload })
       } catch (error) {
         this.pending.delete(id)
         clearTimeout(timer)
@@ -165,9 +188,17 @@ export interface SemanticIndex {
   size(): number
   /** 取已入库向量（体检时按对比较余弦用；未入库返回 undefined）。 */
   vectorOf(id: string): Float32Array | undefined
+  /**
+   * 交叉编码精排：把 (查询, 候选正文) 成对喂模型打分，返回与入参同序的 0~1 相关度。
+   * 未配置/未就绪/失败一律返回 undefined（调用方保留原余弦顺序）。
+   */
+  rerank(query: string, passages: string[]): Promise<number[] | undefined>
+  /** 精排模型是否可用（只做能力探测，不强行加载）。 */
+  rerankAvailable(): boolean
   /** 关掉子进程（插件卸载时）。 */
   dispose(): void
   readonly model: string
+  readonly rerankModel: string
 }
 
 export function createSemanticIndex(store: VectorStore, opts: SemanticIndexOptions): SemanticIndex {
@@ -192,6 +223,7 @@ export function createSemanticIndex(store: VectorStore, opts: SemanticIndexOptio
    * 都弹一次子进程（模型缺失时尤其致命）。
    */
   let failedUntil = 0
+  let rerankFailedUntil = 0
   const cooldown = 60_000
 
   const embed = async (texts: string[]): Promise<Float32Array[] | undefined> => {
@@ -208,6 +240,7 @@ export function createSemanticIndex(store: VectorStore, opts: SemanticIndexOptio
 
   return {
     model,
+    rerankModel: opts.rerankModel ?? '',
     async embedQuery(query: string): Promise<Float32Array | undefined> {
       const text = queryTextOf(query, model)
       if (text.length === 0) return undefined
@@ -264,6 +297,29 @@ export function createSemanticIndex(store: VectorStore, opts: SemanticIndexOptio
     },
     vectorOf(id: string): Float32Array | undefined {
       return loadVectors().get(id)
+    },
+    async rerank(query: string, passages: string[]): Promise<number[] | undefined> {
+      const modelDir = opts.rerankModelDir
+      const trimmed = query.trim()
+      if (modelDir === undefined || modelDir.length === 0) return undefined
+      if (trimmed.length === 0 || passages.length === 0) return undefined
+      if (Date.now() < rerankFailedUntil) return undefined
+      try {
+        const pairs = passages.map((passage) => ({ query: trimmed, passage: String(passage ?? '').slice(0, RERANK_PASSAGE_MAX) }))
+        const result = await child.rerank(pairs, modelDir)
+        const scores = result.scores
+        if (scores === undefined || scores.length !== passages.length) return undefined
+        return scores
+      } catch (error) {
+        // 失败冷却 60s，避免每条消息都去拉一次重模型（加载要 1 秒、占 0.3G）。
+        rerankFailedUntil = Date.now() + cooldown
+        console.error('[meow-memory] 精排失败，本次保留余弦顺序：', error instanceof Error ? error.message : String(error))
+        return undefined
+      }
+    },
+    rerankAvailable(): boolean {
+      const modelDir = opts.rerankModelDir
+      return modelDir !== undefined && modelDir.length > 0 && Date.now() >= rerankFailedUntil
     },
     dispose() {
       child.close()

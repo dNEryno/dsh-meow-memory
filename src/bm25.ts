@@ -308,6 +308,8 @@ export interface RankedHit {
     decay?: number
     /** 语义召回：本条与查询的余弦相似度（语义路关闭时不产出）。 */
     semantic?: number
+    /** 精排：交叉编码给出的「有没有回答问题」置信度（精排关闭或不可用时无此字段）。 */
+    rerank?: number
   }
 }
 
