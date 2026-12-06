@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.33.7：从 profile 拷贝装改为本地 link 依赖（彻底免疫官方更新覆盖）
+
+- **问题**：此前是把 `lib/` 拷进 `profiles/desktop/node_modules/meow-memory/`，依赖声明仍是 npm 的 `"meow-memory": "0.33.2"`。任何人点一次插件更新（或刷新依赖），官方包就会把整个 `lib/` 覆盖回去——语义召回、归档护栏、memory_audit/restore/merge 全没了，且不会有任何报错。
+- **改法**：源码迁到稳定目录 `C:\Users\LoveSS\.dsh\plugins\meow-memory`，profile 依赖改为 `"meow-memory": "link:C:/Users/LoveSS/.dsh/plugins/meow-memory"`，`node_modules/meow-memory` 变成指向它的符号链接。`dsh-update-checker` 的 `isLocalLink()` 会把这些条目标成 `localLink` 直接 `ignored`（理由：linked from a source directory, not installed from a registry），面板不再提示、更新按钮也不会去动它。
+- **版本号 0.33.6 → 0.33.7**：npm 上 `latest` 恰好也是 0.33.6，同号会让面板判成「已最新」而看不出这是我们自己的构建；升到 0.33.7 是本地分支标识，不代表上游有新版本。
+- **`files` 补 `lib/semantic-worker.mjs`**：原 `files` 只列了 `lib/index.js` / `lib/client.js` / `lib/prompts/**`，从 git 或 npm 装会漏掉语义编码子进程，`fork()` 直接 ENOENT——本地直拷才没暴露。现在从任何来源安装都会带上它。
+- **本地开发依赖**：插件目录 `node_modules` 用 junction 链回 `esbuild` / `jsdom` / `@deepseek-ai/schemastery` / `@huggingface` / `onnxruntime-node`（`@deepseek-ai/dsh-llm` 不链——那是宿主 peer，链进来会让离线测试能跑但掩盖真实解析路径）。
+- **校验**：`node build.mjs` → `lib/index.js` 336071B / SHA256 前缀 `2C7D2F3BAA1D5B62`；`node test.mjs` **844 passed / 0 failed**；`node scripts/check-lang.mjs` en / pt-br 全键对齐；`pnpm install --lockfile-only` 后 specifier 与 lockfile 仍指 `link:`；profile 218 个 `node_modules` 条目零悬空链接；重挂 `include:meow-memory` 后 `perf.log` 有 `semantic: index ready`、`dream-debug.log` 有 `sem=359 semPending=0`，11 个记忆工具全部在线。
+- **备份**：`C:\36\tmp\meow-memory-backup-20261206-1415-link`（package.json / pnpm-lock.yaml / pnpm-workspace.yaml / cordis.patch.yml / 旧 node_modules 副本）。
+
 ## fork 分支：写后即编码（新记忆不再等下一次检索才进向量表）
 
 - **问题**：语义召回上线后，写入侧只把「已有条目」编码入库用于判重，**新内容自己算出来的向量当场就丢了**——`rememberTool` 的语义段只调 `embedRaw` 比对、没有 `store.put`。结果是刚记住的事，这一轮换个说法还搜不到；得等下一次 `memory_search` / `memory_find_similar` / `memory_audit` / `memory_merge` 的 `ensureIndexed(docs)` 才补上。命中注入虽每轮都跑语义路，但只编码候选池里的 fact/lesson/rules/topic，且排除本会话自己建的——project 层新条目更晚。实测活库 2112 条 active 里有 4 条（正是刚写入的那批）没有向量。
