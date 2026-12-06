@@ -4,7 +4,7 @@
  * 部分 2：apply 级（mock ctx：工具注册、pre-step 注入、turn-stopping 反思、disabled）。
  * 用法：node test.mjs（先 build）
  */
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, utimesSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync, utimesSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -3591,6 +3591,184 @@ rmSync(wsNoDb, { recursive: true, force: true })
   const { CONFIG_DEFAULTS, factoryDefaultOf } = await import('./lib/index.js')
   check('config: hybridRecall 出厂默认关', CONFIG_DEFAULTS.hybridRecall === false && factoryDefaultOf({ key: 'hybridRecall' }) === false, String(CONFIG_DEFAULTS.hybridRecall))
   check('config: rrfK 出厂默认 60', CONFIG_DEFAULTS.rrfK === 60 && factoryDefaultOf({ key: 'rrfK' }) === 60, String(CONFIG_DEFAULTS.rrfK))
+}
+
+// ── 语义召回（semanticRecall）：向量表 / 余弦 / 名次融合 ─────────────────────
+// 目标：意思一样、关键词不同也能搜到。做法＝把查询与记忆都编码成 512 维向量，
+// 余弦相似度排名后与词法名次做 RRF 融合。这里只测不依赖模型的部分（纯函数 +
+// 存储），模型本身由运行时自证。
+{
+  const sem = await import('./lib/index.js')
+  const DAY = 86_400_000
+  const now = Date.now()
+
+  // 1) 余弦相似度：同向=1、正交=0、反向=-1、零向量=0（不能 NaN 污染排序）
+  const v = (...args) => Float32Array.from(args)
+  check('semantic: 余弦 同向=1', Math.abs(sem.cosineSimilarity(v(1, 2, 3), v(1, 2, 3)) - 1) < 1e-6)
+  check('semantic: 余弦 正交=0', Math.abs(sem.cosineSimilarity(v(1, 0), v(0, 1))) < 1e-6)
+  check('semantic: 余弦 反向=-1', Math.abs(sem.cosineSimilarity(v(1, 0), v(-1, 0)) + 1) < 1e-6)
+  check('semantic: 余弦 零向量=0 且非 NaN', sem.cosineSimilarity(v(0, 0), v(1, 1)) === 0)
+  check('semantic: 余弦 维度不一致=0', sem.cosineSimilarity(v(1, 2), v(1, 2, 3)) === 0)
+
+  // 2) 向量与 BLOB 互转必须无损（Float32 精度内）
+  const vec = Float32Array.from([0.5, -1.25, 3.5, 0])
+  const blob = sem.encodeVector(vec)
+  const back = sem.decodeVector(blob)
+  check('semantic: 向量 BLOB 往返无损', back.length === 4 && Math.abs(back[0] - 0.5) < 1e-6 && Math.abs(back[1] + 1.25) < 1e-6 && Math.abs(back[2] - 3.5) < 1e-6)
+  check('semantic: BLOB 字节数 = 4 维 × 4', blob.length === 16)
+
+  // 3) 向量表：写入/读回/按模型隔离/文本变更失效
+  {
+    const tmp = mkdtempSync(join(tmpdir(), 'mm-sem-'))
+    const store = sem.createVectorStore(join(tmp, 'memory.db'))
+    try {
+      store.put({ id: 'a', model: 'm1', dim: 2, textHash: 'h1', vector: v(1, 0) })
+      store.put({ id: 'b', model: 'm1', dim: 2, textHash: 'h2', vector: v(0, 1) })
+      check('vectordb: 写入后可读回', Math.abs(store.get('a', 'm1').vector[0] - 1) < 1e-6)
+      check('vectordb: 别的模型查不到', store.get('a', 'm2') === undefined)
+      check('vectordb: 已存文本哈希可查（跳过重编码）', store.hashOf('a', 'm1') === 'h1')
+      store.put({ id: 'a', model: 'm1', dim: 2, textHash: 'h9', vector: v(0, 1) })
+      check('vectordb: 同 id 覆盖而非新增', store.hashOf('a', 'm1') === 'h9' && store.count('m1') === 2)
+      store.loadAll('m1')
+      check('vectordb: loadAll 返回全部向量', store.loadAll('m1').size === 2)
+    } finally {
+      store.close()
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+
+  // 4) 名次融合：语义路必须能把词法漏掉的条目拉上来，且词法第一名不会无故被踢掉
+  {
+    const lexical = [
+      { id: 'kw-first', level: 'fact', title: null, content: '关键词完全命中', importance: 2, updated_at: now, score: 1.0 },
+      { id: 'kw-second', level: 'fact', title: null, content: '关键词部分命中', importance: 2, updated_at: now, score: 0.5 },
+    ]
+    // 语义路：一条词法完全没命中的同义条目、一条无关条目
+    const semantic = [
+      { id: 'synonym', score: 0.82 },
+      { id: 'kw-first', score: 0.40 },
+      { id: 'unrelated', score: 0.05 },
+    ]
+    const fused = sem.fuseRankings(lexical, semantic, {
+      rrfK: 60,
+      k: 5,
+      // 候选全集 = 本次过滤范围内的所有条目；语义路只能从这里补进词法零命中的条目
+      pool: [
+        { id: 'kw-first', level: 'fact', content: '关键词完全命中', importance: 2, updated_at: now },
+        { id: 'kw-second', level: 'fact', content: '关键词部分命中', importance: 2, updated_at: now },
+        { id: 'synonym', level: 'fact', content: '换个说法的同义条目', importance: 2, updated_at: now },
+        { id: 'unrelated', level: 'fact', content: '无关条目', importance: 2, updated_at: now },
+      ],
+    })
+    const ids = fused.map((h) => h.id)
+    check('fuse: 语义独有条目进入结果', ids.includes('synonym'), JSON.stringify(ids))
+    check('fuse: 词法第一名仍在前两名', ids.indexOf('kw-first') <= 1, JSON.stringify(ids))
+    check('fuse: 每条命中带 semantic 分项', typeof fused[0].explain.semantic === 'number')
+    const empty = sem.fuseRankings(lexical, [], { rrfK: 60, k: 5 })
+    check('fuse: 语义路为空时退化为词法序', empty.map((h) => h.id).join(',') === 'kw-first,kw-second', JSON.stringify(empty.map((h) => h.id)))
+
+    // 4b) 相对门槛：bge-small-zh 在本库上无关条目余弦就能到 0.43~0.47，固定绝对门槛
+    // 等于没门槛。只放行「接近本轮最高分」的条目——0.50 与 top1 0.60 差太多，必须挡掉。
+    const relPool = ['best', 'near', 'far'].map((id) => ({ id, level: 'fact', content: id, importance: 2, updated_at: now }))
+    const relSemantic = [
+      { id: 'best', score: 0.6 },
+      { id: 'near', score: 0.57 },
+      { id: 'far', score: 0.5 },
+    ]
+    const relFused = sem.fuseRankings([], relSemantic, { rrfK: 60, k: 5, minSemantic: 0.45, relSemantic: 0.9, pool: relPool })
+    const relIds = relFused.map((h) => h.id)
+    check('fuse: 相对门槛挡掉远低于最高分的条目', !relIds.includes('far'), JSON.stringify(relIds))
+    check('fuse: 相对门槛保留接近最高分的条目', relIds.includes('near'), JSON.stringify(relIds))
+
+    // 4c) 词法强命中不能被语义弱相关条目挤下去（实测：不降权时 BM25 9.4 会被余弦 0.45 顶掉）
+    const strongLex = [
+      { id: 'strong', level: 'lesson', title: null, content: '词法强命中', importance: 2, updated_at: now, score: 9.4 },
+      { id: 'weak', level: 'lesson', title: null, content: '词法弱命中', importance: 2, updated_at: now, score: 0.9 },
+    ]
+    const noisySemantic = [
+      { id: 'noise1', score: 0.47 },
+      { id: 'noise2', score: 0.465 },
+      { id: 'noise3', score: 0.46 },
+      { id: 'strong', score: 0.4 },
+    ]
+    const noisePool = ['strong', 'weak', 'noise1', 'noise2', 'noise3'].map((id) => ({ id, level: 'lesson', content: id, importance: 2, updated_at: now }))
+    const guarded = sem.fuseRankings(strongLex, noisySemantic, { rrfK: 60, k: 5, minSemantic: 0.45, relSemantic: 1.0, semWeight: 0.5, pool: noisePool })
+    check('fuse: 词法强命中不被语义噪声顶下去', guarded[0].id === 'strong', JSON.stringify(guarded.map((h) => h.id)))
+  }
+
+  // 5) 出厂默认：语义召回关、模型名固定
+  const { CONFIG_DEFAULTS, factoryDefaultOf } = await import('./lib/index.js')
+  check('config: semanticRecall 出厂默认关', CONFIG_DEFAULTS.semanticRecall === false && factoryDefaultOf({ key: 'semanticRecall' }) === false, String(CONFIG_DEFAULTS.semanticRecall))
+  check('config: semanticModel 出厂默认 bge-small-zh', CONFIG_DEFAULTS.semanticModel === 'Xenova/bge-small-zh-v1.5', String(CONFIG_DEFAULTS.semanticModel))
+
+  // 5b) render 精度：semantic 必须按千分位四舍五入（0.619 不能变成 1 或 0）。
+  // 此前写成 Math.round(x) * 1000 / 1000，恒得 0 或 1，活库上表现为「semantic=0/1」，
+  // 差点被当成「语义分算错」再查一轮。
+  const renderSem = searchTool.output.render({}, {
+    note: '',
+    hits: [{
+      level: 'fact',
+      id: '0msemx-0000000000000000000000',
+      project: null,
+      content: 'x',
+      keywords: [],
+      updated_at: Date.now(),
+      score: 0.03,
+      explain: { bm25: 1, importance: 2, recencyWeight: 1, status: 'active', score: 0.03, semantic: 0.619 },
+    }],
+  }).map((p) => p.text).join('\n')
+  check('render: semantic 按千分位精度输出', renderSem.includes('semantic=0.619'), renderSem.split('\n').pop())
+
+  // 6) 产物完整性：src 里导出的每个辅助函数，产物中被调用时必须有本地绑定。
+  // 背景（两次踩同一个坑）：esbuild 不做类型检查。
+  //   a. 少写 import → 裸标识符原样进产物（dshHomeDir）；
+  //   b. 只写文件尾 `export { x } from './y.js'`（re-export 不建立本地绑定）
+  //      → 同样拿到裸标识符（createVectorStore / createSemanticIndex）。
+  // 两者都只在运行时抛 ReferenceError，且被上层 catch 吞成一行日志，表现为
+  // 「功能开关开着却完全不生效」。这里把 src 的导出面与产物绑定做对账。
+  const bundleText = readFileSync(new URL('./lib/index.js', import.meta.url), 'utf8')
+  const definedNames = new Set()
+  for (const m of bundleText.matchAll(/(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g)) definedNames.add(m[1])
+  for (const m of bundleText.matchAll(/\bimport\s*\{([^}]*)\}/g)) {
+    for (const part of m[1].split(',')) {
+      const seg = part.trim()
+      if (seg === '') continue
+      const alias = seg.split(/\s+as\s+/)
+      definedNames.add((alias[1] ?? alias[0]).replace(/^type\s+/, '').trim())
+    }
+  }
+  const srcDir = new URL('./src/', import.meta.url)
+  const exportedHelpers = new Set()
+  for (const file of readdirSync(srcDir).filter((f) => f.endsWith('.ts'))) {
+    const text = readFileSync(new URL(file, srcDir), 'utf8')
+    for (const m of text.matchAll(/^export\s+(?:async\s+)?(?:function|const|class)\s+([A-Za-z_$][\w$]*)/gm)) exportedHelpers.add(m[1])
+  }
+  const unbound = [...exportedHelpers].filter((name) => {
+    const used = new RegExp(`(?:^|[^.\\w$])${name}\\s*\\(`, 'm').test(bundleText)
+    return used && !definedNames.has(name)
+  })
+  check('产物：被调用的导出助手都有本地绑定（无裸标识符）', unbound.length === 0, unbound.join(','))
+
+  // 7) 端到端：语义索引真的能被创建（这条单独存在，是因为上面那条只查静态绑定，
+  // 查不出「链路上游返回值不对」这类运行时问题）。
+  const vecDir = mkdtempSync(join(tmpdir(), 'meow-vec-'))
+  try {
+    const store = sem.createVectorStore(join(vecDir, 'v.db'))
+    check('vector store: 能建表并读写', (() => {
+      store.put({ id: 'x', model: 'm', dim: 2, textHash: 'h', vector: new Float32Array([1, 0]) })
+      const got = store.get('x', 'm')
+      const restored = got === undefined ? [] : [...got.vector]
+      return store.count('m') === 1 && got.dim === 2 && Math.abs(restored[0] - 1) < 1e-6
+    })(), 'vector store roundtrip')
+    store.close()
+  } finally {
+    // Windows 上刚 close 的 SQLite 文件句柄可能还悬着一瞬，删不掉不算测试失败。
+    try {
+      rmSync(vecDir, { recursive: true, force: true })
+    } catch {
+      /* 临时目录残留不影响判定 */
+    }
+  }
 }
 
 // 信任门隔离收尾（#64）：env 装回、临时 home 清掉。

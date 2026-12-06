@@ -40,6 +40,16 @@ export const CONFIG_DEFAULTS = {
   hybridRecall: false,
   /** 混合召回的 RRF 常数：score = Σ 1/(rrfK + 名次)。60 为信息检索惯用值。 */
   rrfK: 60,
+  /** 语义召回（默认关）：把查询与记忆都编码成稠密向量，余弦排名后与词法名次做
+   *  RRF 融合——解决「意思一样、用词完全不同」搜不到的问题。开启后首次检索会在
+   *  后台分批给全库补编码（每条 512 维），完成后常驻内存。 */
+  semanticRecall: false,
+  /** 语义召回用的本地模型（须已下载到 dsh-knowledge 的模型缓存目录）。 */
+  semanticModel: 'Xenova/bge-small-zh-v1.5',
+  /** 语义路最低余弦分（绝对底线，配合「相对本轮最高分」双闸）：低于此值不参与名次
+   *  融合。bge-small-zh 在中文短文本上的底噪很高（实测无关条目中位数 0.33~0.43），
+   *  所以真正的闸门是相对门槛，这个值只是防呆。 */
+  semanticMinScore: 0.45,
   autoMigrate: true,
   /** 全局目录选择：''=默认（平台用户主目录）；预设标记或绝对路径见 home-dir.ts。
    *  恢复默认写入 ''（而非删字段）=回落平台默认目录。 */

@@ -306,6 +306,8 @@ export interface RankedHit {
     routeHeat?: number
     rrf?: number
     decay?: number
+    /** 语义召回：本条与查询的余弦相似度（语义路关闭时不产出）。 */
+    semantic?: number
   }
 }
 

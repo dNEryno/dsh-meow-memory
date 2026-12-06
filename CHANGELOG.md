@@ -1,5 +1,19 @@
 # Changelog
 
+## fork 分支：语义召回（本地向量 + 名次融合）（[dNEryno/dsh-meow-memory](https://github.com/dNEryno/dsh-meow-memory)，未发版、未提 PR）
+
+### 新增：第三路语义召回——「意思一样、用词完全不同」也能找回
+
+- **开关**：`semanticRecall`（默认 **false**）、`semanticModel`（默认 `Xenova/bge-small-zh-v1.5`）、`semanticMinScore`（默认 0.45），设置页「注入」组可改；三者都在 `LIVE_CONFIG_KEYS` 里，改完即时生效。关闭时不加载任何模型、不建表、检索路径逐位等同旧实现。
+- **模型**：复用 DSH 已有缓存目录 `<DSH_HOME>/cache/dsh-knowledge/local-models/<model>`（dsh-knowledge 下载的 bge-small-zh v1.5，512 维、量化版约 24 MB）；目录不存在时打一行 warn 并退化为纯词法，绝不影响检索。
+- **编码子进程**（`src/semantic-worker.mjs` + `src/semantic-index.ts`）：`fork` 独立 node 子进程跑 `@huggingface/transformers` + `onnxruntime-node`（`pipeline('feature-extraction', …, {dtype:'q8'})`，bge 用 `cls` 池化、查询侧加 `为这个句子生成表示以用于检索相关文章：` 前缀）。模型加载约 2 秒、常驻约 200 MB；请求 30 秒超时即 kill 重建，连续失败熔断 60 秒。主进程只做余弦计算，检索不会因模型卡住而卡住。
+- **向量存储**：同一 SQLite 库内新增 `mem_vectors(id, model, dim, text_hash, vector BLOB, updated_at, PRIMARY KEY(id, model))`；按 `text_hash` 增量编码，`ensureIndexed` 每次最多花 4 秒补编码，其余留到下次（离线全量 1841 条约 19.7 秒，实际分几轮补完）。
+- **融合**（`fuseRankings`）：词法与语义各自名次做 RRF，`rrf = 1/(k+词法名次) + 0.5/(k+语义名次)`；语义分还要过**相对门槛** `max(0.45, 最高语义分 × 0.9)` 才计入。原因是 bge-small-zh 在中文短文本上余弦底噪很高（实测 p50 就有 0.33~0.46，top1 仅 0.48~0.64），固定绝对门槛等于不设门槛——实测会拿 0.45 的无关条目把 BM25 9.4 的强命中挤到第 3。语义路权重取 0.5，保证「补漏」而不是「抢位」。
+- **explain**：命中项在开关打开且算出语义分时多返回 `semantic`（余弦原值）；`memory_search` 的 note 会带 `语义召回未生效：<原因>`（`no-index` / `no-query-vector` / `error:…`），不再出现「开关开着却静默不生效」。
+- **校验**：`node test.mjs` 784 passed / 0 failed（760 基线 + 24 新断言）；`node tests/build-host-peers.mjs` PASS；`node scripts/check-lang.mjs` en / pt-br 与 zh 全键对齐。
+- **踩坑记录（都写进了测试）**：①esbuild 不做类型检查，漏写 import 或只写 `export { x } from './y.js'`（re-export 不建立本地绑定）都会把裸标识符打进产物，运行时 `ReferenceError` 被上层 catch 吞成一行日志，表现为「功能开关开着完全不生效」——新增对账测试扫 `src/*.ts` 的导出面与产物绑定。②`fork` 出的子进程不能 `child.unref()`（IPC 通道还在，父进程会以为无事可做直接退出），且必须用 `process.on('message')` / `process.send()`，不能用 `worker_threads` 的 `parentPort`。③explain 的千分位写成 `Math.round(x) * 1000 / 1000` 恒得 0 或 1，活库上表现为 `semantic=0`。
+- **实测（真实库 1887 条 active）**：语义向量已全量补齐；「插件更新会不会覆盖我改的代码」这类口语化查询，语义分 top5 = 0.639/0.630/0.630/0.620/0.619，融合后前 6 条全部落在 update-checker / cordis.patch / 备份规矩这一簇，词法只命中 3 条的查询也能召回 21 条相关。
+
 ## fork 分支：混合召回 + 平滑衰减（[dNEryno/dsh-meow-memory](https://github.com/dNEryno/dsh-meow-memory)，未发版、未提 PR）
 
 ### 新增：三路召回 RRF 融合 + 按重要性分级的连续半衰期衰减
@@ -12,7 +26,7 @@
 - **融合**：RRF，`score = Σ 1/(rrfK + 名次)`，再乘平滑衰减与热度加成 `1 + min(0.5, 0.02·log1p(hit_count))`。各路分数量纲不同，加权相乘要调参、RRF 只看名次零调参。
 - **衰减**：新增 `decayWeight(ageMs, halfLifeDays) = 2^(-age/halfLife)` 与 `salienceHalfLife(importance)`（≥4→730 天 / ≥3→365 / ≥2→90 / 其余 30）。九档跳变（180 天后一刀 0.08）被替换为连续半衰期，importance 豁免语义保留。命中链路 `keywordHitScore` 在开关打开时同口径。
 - **explain**：`memory_search` 命中项在开关打开时额外返回 `routeBm25 / routePrf / routeHeat / rrf / decay`（输出 schema 已同步补字段）；三语言 tools.md 补 `memory_search.out.hits.explain.route` 说明。
-- **不做真向量检索**：需外部 embedding 或数百 MB 本地模型，与本插件「纯本地 SQLite、零外部依赖」定位冲突；接口留在 `SearchOptions`，将来接得上。
+- **不做真向量检索（本阶段）**：需外部 embedding 或数百 MB 本地模型，与「纯本地 SQLite、零外部依赖」定位冲突；接口留在 `SearchOptions`，后来接成了本地 bge-small-zh（见上方语义召回一节）。
 - **校验**：`node test.mjs` 746 passed / 0 failed（722 原有 + 24 新断言，原断言一条未改）；`node tests/build-host-peers.mjs` PASS；`node scripts/check-lang.mjs` en / pt-br 与 zh 全键对齐。
 - **实测（真实库 742 条 active）**：5 个查询 4 个榜首变化、共新捞进旧 top8 之外 16 条；单次检索 51.3ms → 57.6ms（1.12×）。
 

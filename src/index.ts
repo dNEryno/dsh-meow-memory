@@ -29,7 +29,7 @@ import { dirname, join } from 'node:path'
 import { backupMemoryDb, closeAllDbs, getDb, memoryDbPath } from './db.js'
 import { parseModelSpec, REFLECT_DELEGATE_MARKER, REFLECT_DONE_DELEGATE_MARKER, DREAM_DELEGATE_MARKER, type AgentOptionsSpec } from './delegate.js'
 import { CONFIG_DEFAULTS } from './defaults.js'
-import { activeHomeDir, homeDirPresets, resolveHomeDir, switchHomeDir } from './home-dir.js'
+import { activeHomeDir, dshHomeDir, homeDirPresets, resolveHomeDir, switchHomeDir } from './home-dir.js'
 import { ensureV0SessionsMigrated } from './migrate-v0.js'
 
 import {
@@ -54,6 +54,11 @@ import { buildHitInjection, buildInjection, buildReinjection, clearReinjectPendi
 import { migrateLegacy } from './migrate.js'
 import { buildReflectMessage, consecutiveToolSteps, PLUGIN_SOURCE, REFLECT_MARKER, scanTurn } from './reflect.js'
 import { isMeowSource } from './source.js'
+// 注意：这两个必须在本地绑定。文件尾部的 `export { … } from './semantic.js'`
+// 只是转出口，不会在当前作用域建立变量——只写 re-export 会在运行时抛
+// ReferenceError（esbuild 不做类型检查，裸标识符会原样进产物）。
+import { createVectorStore } from './semantic.js'
+import { createSemanticIndex, type SemanticIndex } from './semantic-index.js'
 import { registerMemoryTools, setMemoryToolGate } from './tools.js'
 import { authGateLazy } from './auth-gate.js'
 import { resolveSlotText, setPromptLang } from './prompt-loader.js'
@@ -256,6 +261,14 @@ const config = z.object({
   hybridRecall: z.boolean().default(false),
   /** 混合召回的 RRF 常数（60 为信息检索惯用值）：score = Σ 1/(rrfK + 名次)。 */
   rrfK: z.number().min(1).max(1000).default(60),
+  /** 语义召回（默认关）：查询与记忆都编码成稠密向量，余弦排名后与词法名次 RRF
+   *  融合，解决「意思一样、用词完全不同」搜不到。向量存 memory.db 的 mem_vectors
+   *  表，随库备份；模型在 fork 子进程里跑，不占宿主内存。 */
+  semanticRecall: z.boolean().default(false),
+  /** 语义召回模型（须在 dsh-knowledge 的模型缓存里已下载）。 */
+  semanticModel: z.string().default('Xenova/bge-small-zh-v1.5'),
+  /** 语义路最低余弦分（绝对底线，真正的闸门是相对本轮最高分的比值）。 */
+  semanticMinScore: z.number().min(0).max(1).default(0.45),
   /** prompt 语言（prompts/<lang>/ 语言包目录名）：决定注入/反思/dream 文案、工具
    *  描述与 BM25 分词的语言。**首次使用建议显式配置**——记忆条目语言必须与 BM25
    *  关键词语言一致，否则检索匹配率崩（详见 README）。zh=内置默认；en 等社区语言包
@@ -477,6 +490,10 @@ interface ResolvedConfig {
   /** 混合召回开关（默认 false）与 RRF 常数：检索期消费（searchTool / 命中注入）。 */
   hybridRecall: boolean
   rrfK: number
+  /** 语义召回：默认关。开启后 memory_search 走「词法 + 向量余弦」RRF 融合。 */
+  semanticRecall: boolean
+  semanticModel: string
+  semanticMinScore: number
   /** undefined = 用户未配置（首次设置引导的触发信号）；运行时语言兜底 zh。 */
   promptLang: string | undefined
   dream: DreamConfig
@@ -512,6 +529,13 @@ function resolveConfig(config: unknown): ResolvedConfig {
     autoMigrate: c.autoMigrate ?? true,
     hybridRecall: c.hybridRecall === true,
     rrfK: typeof c.rrfK === 'number' && Number.isFinite(c.rrfK) && c.rrfK >= 1 ? Math.round(c.rrfK) : 60,
+    semanticRecall: c.semanticRecall === true,
+    semanticModel: typeof c.semanticModel === 'string' && c.semanticModel.trim()
+      ? c.semanticModel.trim()
+      : 'Xenova/bge-small-zh-v1.5',
+    semanticMinScore: typeof c.semanticMinScore === 'number' && Number.isFinite(c.semanticMinScore) && c.semanticMinScore >= 0 && c.semanticMinScore <= 1
+      ? c.semanticMinScore
+      : 0.45,
     promptLang: typeof c.promptLang === 'string' && c.promptLang.trim() ? c.promptLang.trim() : undefined,
     dream: {
       enabled: d.enabled ?? true,
@@ -795,7 +819,7 @@ const SETTINGS_SOURCE_WAIT_MS = 250
 // 注册期消费的字段（projectDir/homeDir/enabled/delegate.modelSpec + setPromptLang 的
 // 启动调用）保持冻结：热改需要 dispose+重入，设置页按「需重载」语义对待（#26 同口径）。
 
-const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'hybridRecall', 'rrfK', 'reinject', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
+const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'hybridRecall', 'rrfK', 'semanticRecall', 'semanticModel', 'semanticMinScore', 'reinject', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
 const LIVE_DREAM_KEYS = ['enabled', 'idleMinutes', 'suppressWindows', 'suppressLeadMinutes', 'checkMinutes', 'timeZone', 'rulesReviewDays'] as const
 
 /** 工作区是否在停用名单（归一后精确匹配）。导出供测试直调。 */
@@ -1325,6 +1349,38 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
       return getDb(ws, resolved.projectDir).getMemoryScope(sid).write ? '此窗口已停止写入记忆（记忆参与开关）。' : null
     },
   })
+  // 语义召回索引：按工作区懒创建（关着不 spawn、不占内存）。向量存进同一个
+  // memory.db 的 mem_vectors 表——随库备份/迁移，不额外造第二个文件。
+  const semanticStores = new Map<string, { store: ReturnType<typeof createVectorStore>; index: SemanticIndex }>()
+  const semanticIndexFor = (workspace: string): SemanticIndex | undefined => {
+    if (resolved.semanticRecall !== true) return undefined
+    const key = normalizeWorkspacePath(workspace)
+    const cached = semanticStores.get(key)
+    if (cached !== undefined) return cached.index
+    try {
+      const modelDir = join(dshHomeDir(), 'cache', 'dsh-knowledge', 'local-models', resolved.semanticModel)
+      if (!existsSync(modelDir)) {
+        ctx.logger.warn(`meow-memory: 语义模型目录不存在，跳过语义召回：${modelDir}`)
+        // 落盘一份：logger.warn 不进 DSH 日志文件，否则「语义路静默不生效」无从查证。
+        perf(`semantic: model missing dir=${modelDir}`)
+        return undefined
+      }
+      const store = createVectorStore(memoryDbPath(workspace, resolved.projectDir))
+      const index = createSemanticIndex(store, {
+        modelDir,
+        model: resolved.semanticModel,
+        cacheDir: modelDir,
+      })
+      semanticStores.set(key, { store, index })
+      perf(`semantic: index ready pid=${process.pid} ws=${key} model=${resolved.semanticModel}`)
+      return index
+    } catch (error) {
+      const detail = error instanceof Error ? `${error.message} @ ${(error.stack ?? '').split('\n')[1]?.trim() ?? ''}` : String(error)
+      ctx.logger.warn(`meow-memory: 语义索引初始化失败，退化为纯词法检索：${detail}`)
+      perf(`semantic: init failed pid=${process.pid} ws=${key} error=${detail}`)
+      return undefined
+    }
+  }
   registerMemoryTools((t) => {
     const dispose = ctx.tools.register(t)
     if (typeof dispose === 'function') toolDisposers.push(dispose)
@@ -1333,6 +1389,9 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     // 活配置 getter：设置页改完立即生效（工具在注册期创建一次，不能把开关固化进去）。
     hybridRecall: () => resolved.hybridRecall === true,
     rrfK: () => resolved.rrfK,
+    semanticRecall: () => resolved.semanticRecall === true,
+    semanticMinScore: () => resolved.semanticMinScore,
+    semanticIndex: semanticIndexFor,
   })
   // 会话列表"已 dream"小月牙信号（用户拍板 2026-08-19）：dream 开始推 dreaming、
   // 完成推 dreamed、有新活动推 active。
@@ -2317,6 +2376,20 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     pluginTurnSteps.clear() // #120：热重载不残留整理轮步数计数/熔断闩（新实例重新计数）
     pluginTurnCapAbort.clear()
     broadcast.dispose()
+    // 语义子进程必须显式关：ffork 出来的 node 进程不会被宿主顺手带走。
+    for (const { store, index } of semanticStores.values()) {
+      try {
+        index.dispose()
+      } catch {
+        /* 已退出 */
+      }
+      try {
+        store.close()
+      } catch {
+        /* 已关闭 */
+      }
+    }
+    semanticStores.clear()
     try {
       closeAllDbs()
     } catch {
@@ -2459,6 +2532,8 @@ export { migrateLegacy } from './migrate.js'
 export { buildHitInjection, buildInjection, buildReinjection, buildProjectSectionText, readSeen, markSearched, markAccessed, readInjected, markInjected, markProjectQueried, readProjectQueried, markWritten, readWritten, markReinjectPending, clearReinjectPending, isReinjectPending, MAX_REINJECT_PROJECTS, MAX_REINJECT_WRITTEN, sessionsFile, getCurrentProject, setCurrentProject, releaseSeen } from './inject.js'
 export { buildReflectMessage, consecutiveToolSteps, scanTurn } from './reflect.js'
 export { tokenize, stemEn, search, hybridSearch, keywordHitScore, findSimilar, topicDrift, recencyWeight, decayWeight, salience, salienceHalfLife } from './bm25.js'
+export { DEFAULT_SEMANTIC_MODEL, BGE_QUERY_INSTRUCTION, poolingForModel, queryTextOf, semanticTextOf, hashSemanticText, cosineSimilarity, encodeVector, decodeVector, createVectorStore, fuseRankings, type SemanticRank, type VectorStore } from './semantic.js'
+export { createSemanticIndex, type SemanticIndex } from './semantic-index.js'
 export { fillTemplate, keyedValue, resolveSlotText, setPromptLang, getPromptLang, DEFAULT_LANG, SLOTS } from './prompt-loader.js'
 export { DEFAULT_HOME_DIR, activeHomeDir, setActiveHomeDir, dshHomeDir, pluginRootDir, homeDirPresets, resolveHomeDir, switchHomeDir, type HomeDirSwitch } from './home-dir.js'
 export { setMemoryToolGate, registerMemoryTools } from './tools.js'

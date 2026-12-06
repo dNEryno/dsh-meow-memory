@@ -12,6 +12,8 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { appendFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { findSimilar, search, tokenize, type RankedHit } from './bm25.js'
+import { fuseRankings, type SemanticRank } from './semantic.js'
+import type { SemanticIndex } from './semantic-index.js'
 import { getDb, getDreamWorkspace, globalProjectMarker, isGlobalProject, projectCovers, projectLabel, projectList, relativeTime, type Level, LEVELS, type MemoryPatch, type MemoryRow, type ProjectSubcategory, PROJECT_SUBCATEGORIES } from './db.js'
 import { fillTemplate, keyedValue } from './prompt-loader.js'
 import { activeHomeDir, homeDirPresets, resolveHomeDir, switchHomeDir } from './home-dir.js'
@@ -532,6 +534,12 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
   // 混合召回是活配置：每次检索现读（设置页改了立即生效，不必重挂插件）。
   const hybrid = (): boolean => reco.hybridRecall?.() === true
   const rrfKOf = (): number | undefined => reco.rrfK?.()
+  // 语义召回同样走活配置：开关关着的时候一条代码都不跑（不 spawn 子进程）。
+  const semanticOn = (): boolean => reco.semanticRecall?.() === true
+  const semanticMinOf = (): number => {
+    const value = reco.semanticMinScore?.()
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0.45
+  }
   return {
     name: 'memory_search',
     description: T('memory_search.description'),
@@ -586,6 +594,7 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
                     routeHeat: { type: 'number' },
                     rrf: { type: 'number' },
                     decay: { type: 'number' },
+                    semantic: { type: 'number' },
                   },
                 },
               },
@@ -611,7 +620,9 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
           if (ex !== undefined) {
             // 混合召回打开时（rrf 有值）额外透出三路名次与衰减权重，便于排查"为什么排这"。
             const route = ex.rrf === undefined ? '' : ` route(bm25/prf/heat)=${String(ex.routeBm25 ?? 0)}/${String(ex.routePrf ?? 0)}/${String(ex.routeHeat ?? 0)} rrf=${String(Math.round((ex.rrf ?? 0) * 1000) / 1000)} decay=${String(Math.round((ex.decay ?? 1) * 1000) / 1000)}`
-            lines.push(`  bm25=${String(ex.bm25 ?? 0)} importance=${String(ex.importance ?? 0)} recencyWeight=${String(ex.recencyWeight ?? 1)} status=${String(ex.status ?? 'active')} score=${String(h.score ?? 0)}${route}`)
+            const semValue = (ex as { semantic?: number }).semantic
+            const sem = semValue === undefined ? '' : ` semantic=${String(Math.round(semValue * 1000) / 1000)}`
+            lines.push(`  bm25=${String(ex.bm25 ?? 0)} importance=${String(ex.importance ?? 0)} recencyWeight=${String(ex.recencyWeight ?? 1)} status=${String(ex.status ?? 'active')} score=${String(h.score ?? 0)}${route}${sem}`)
           }
         }
         return lines.map((t) => ({ type: 'text' as const, text: t }))
@@ -676,7 +687,36 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
       // 全量排名（分高到低）后分段选取（用户拍板 2026-08-19）：
       //   前 5 条无脑取（不排除任何记忆，含已见/本 session 建立的）；
       //   第 6 名起逐个往下，绕开已见（injected+searched）的记忆补足，保证新信息。
-      const ranked = search(query, docs, { k: docs.length, explain, hybrid: hybrid(), rrfK: rrfKOf() })
+      let ranked: RankedHit[] = search(query, docs, { k: docs.length, explain, hybrid: hybrid(), rrfK: rrfKOf() })
+      // 语义召回（第三路）：把查询与候选记忆都编码成向量、余弦排名后与词法名次做
+      // RRF 融合——解决「意思一样、用词完全不同」。任何环节失败都退化为纯词法，
+      // 绝不让检索本身失败（模型未下载/子进程崩了也要能搜）。
+      const semIndex = semanticOn() ? reco.semanticIndex?.(workspace) : undefined
+      // 语义路的失败原因必须可见：它被 catch 兜住后检索照样成功，若不留痕，
+      // 「开关开着却一直没生效」只能靠猜（#202 曾因此白查两轮）。
+      let semanticState: string | undefined = semanticOn() ? (semIndex === undefined ? 'no-index' : 'ready') : undefined
+      if (semIndex !== undefined && docs.length > 0) {
+        try {
+          // 增量补编码：只处理还没有向量（或占比预算内能处理完）的条目，不阻塞检索。
+          await semIndex.ensureIndexed(docs)
+          const queryVector = await semIndex.embedQuery(query)
+          if (queryVector !== undefined) {
+            const semantic: SemanticRank[] = semIndex.search(queryVector, docs.map((d) => d.id), docs.length)
+            ranked = fuseRankings(ranked, semantic, {
+              rrfK: rrfKOf() ?? 60,
+              k: docs.length,
+              minSemantic: semanticMinOf(),
+              pool: docs,
+            })
+            semanticState = `ok/${semantic.length}`
+          } else {
+            semanticState = 'no-query-vector'
+          }
+        } catch (error) {
+          semanticState = `error:${error instanceof Error ? error.message : String(error)}`
+          console.error('[meow-memory] 语义召回失败，本次退化为纯词法检索：', semanticState)
+        }
+      }
       const blindCount = Math.min(5, k)
       const blind = ranked.slice(0, blindCount)
       const fresh: RankedHit[] = []
@@ -694,9 +734,13 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
       // 零命中 + 未显式传 level（#79 顺带）：默认范围不含 soul/user（它们每会话首轮
       // 全量注入、不参与关键词检索）——现场极易误判成"库是空的"，补一句排查指引。
       const explicitLevels = typeof parsed.level === 'string' && parsed.level.trim().length > 0
-      const note = hits.length === 0 && !explicitLevels
+      const baseNote = hits.length === 0 && !explicitLevels
         ? `${BASE_NOTE}本次零命中：默认检索范围是 fact/lesson/topic/rules，soul 与 user 层不参与关键词检索（要查它们请显式传 level，如 {"level":"soul,user"}）；若记忆库刚启用，也可能确实还没有可检索的记忆。`
         : BASE_NOTE
+      // 语义召回开着却没跑成时，把状态直接写在返回里——否则只能靠翻日志猜
+      // （logger.warn 不落盘，#202 因此白查两轮）。
+      const semanticBroken = semanticState !== undefined && !semanticState.startsWith('ok/') && semanticState !== 'ready'
+      const note = explain && semanticBroken ? `${baseNote}（语义召回未生效：${semanticState}；本次仅有词法+热度排名）` : baseNote
       return {
         note,
         hits: reordered.map((h) => {
@@ -729,6 +773,8 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
                           rrf: h.explain.rrf,
                           decay: h.explain.decay ?? 1,
                         }),
+                    // 语义路余弦分（语义召回关闭时不产出）。
+                    ...(h.explain?.semantic === undefined ? {} : { semantic: h.explain.semantic }),
                   },
                 }
               : {}),
@@ -1176,6 +1222,12 @@ export interface RecallOptions {
   hybridRecall?: () => boolean
   /** RRF 常数（活配置 getter）。 */
   rrfK?: () => number
+  /** 语义召回开关（活配置 getter）：开则词法结果与向量余弦名次做 RRF 融合。 */
+  semanticRecall?: () => boolean
+  /** 语义相似度门槛（活配置 getter）。 */
+  semanticMinScore?: () => number
+  /** 语义索引实例（按工作区懒创建；未就绪/失败返回 undefined → 退化纯词法）。 */
+  semanticIndex?: (workspace: string) => SemanticIndex | undefined
 }
 
 export function registerMemoryTools(
@@ -1185,7 +1237,13 @@ export function registerMemoryTools(
 ): void {
   // 门控判定器经 setMemoryToolGate 注入（apply 期设置；工具工厂签名保持不变）。
   register(rememberTool(dir, opts.privacy === true))
-  register(searchTool(dir, { hybridRecall: opts.hybridRecall, rrfK: opts.rrfK }))
+  register(searchTool(dir, {
+    hybridRecall: opts.hybridRecall,
+    rrfK: opts.rrfK,
+    semanticRecall: opts.semanticRecall,
+    semanticMinScore: opts.semanticMinScore,
+    semanticIndex: opts.semanticIndex,
+  }))
   register(findSimilarTool(dir))
   register(readTool(dir))
   register(updateTool(dir, opts.privacy === true))

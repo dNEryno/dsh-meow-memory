@@ -96,6 +96,9 @@ const FIELDS: GroupSpec[] = [
       { key: 'profileMax', label: 'settings.field.profileMax.label', type: 'num', hint: 'settings.field.profileMax.hint' },
       { key: 'hybridRecall', label: 'settings.field.hybridRecall.label', type: 'bool', hint: 'settings.field.hybridRecall.hint' },
       { key: 'rrfK', label: 'settings.field.rrfK.label', type: 'num', hint: 'settings.field.rrfK.hint' },
+      { key: 'semanticRecall', label: 'settings.field.semanticRecall.label', type: 'bool', hint: 'settings.field.semanticRecall.hint' },
+      { key: 'semanticModel', label: 'settings.field.semanticModel.label', type: 'str', hint: 'settings.field.semanticModel.hint' },
+      { key: 'semanticMinScore', label: 'settings.field.semanticMinScore.label', type: 'num', hint: 'settings.field.semanticMinScore.hint' },
     ],
   },
   {

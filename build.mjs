@@ -87,5 +87,6 @@ if (watch) {
     recursive: true,
     filter: keepInPackage,
   });
+  cpSync(new URL('./src/semantic-worker.mjs', import.meta.url), new URL('./lib/semantic-worker.mjs', import.meta.url));
   await Promise.all([build(hostOptions), build(clientOptions)]);
 }
