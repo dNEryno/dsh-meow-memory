@@ -3771,6 +3771,45 @@ rmSync(wsNoDb, { recursive: true, force: true })
   }
 }
 
+// ── 命中链路三件套：②注入字符预算 ③琐碎消息跳过 ④短追问查询改写 ──
+{
+  const inj = await import('./lib/index.js')
+  const DAY2 = 86_400_000
+
+  // ② 注入字符预算：单条超长时截断并留 memory_read 提示，整体不超过预算。
+  const budDir = mkdtempSync(join(tmpdir(), 'meow-budget-'))
+  const budDb = inj.getDb(budDir, '.dsh-meow')
+  const longBody = '很长的记忆正文'.repeat(400) // 约 2800 字
+  const budLong = budDb.insert({ level: 'fact', content: longBody, project: null, keywords: ['预算超长', '截断测试'] }).id
+  const budShort = budDb.insert({ level: 'fact', content: '短小精悍的命中条目', project: null, keywords: ['预算超长', '截断测试'] }).id
+  const budInj = inj.buildHitInjection(budDb, budDir, 's-budget', '预算超长截断测试', { hitTopK: 3, hitMaxChars: 600 }, '.dsh-meow')
+  check('budget: 注入块总长受 hitMaxChars 约束', budInj !== null && budInj.text.length <= 600 + 200, String(budInj === null ? 'null' : budInj.text.length))
+  check('budget: 截断条目带 memory_read 提示', budInj !== null && budInj.text.includes('memory_read'), budInj === null ? 'null' : budInj.text.slice(0, 120))
+  const budUnlimited = inj.buildHitInjection(budDb, budDir, 's-budget2', '预算超长截断测试', { hitTopK: 3, hitMaxChars: 0 }, '.dsh-meow')
+  check('budget: 0 = 不限长（旧行为）', budUnlimited !== null && budUnlimited.text.includes(longBody.slice(0, 200)), String(budUnlimited === null ? 'null' : budUnlimited.text.length))
+  budDb.update('fact', budLong, { status: 'archived' })
+  budDb.update('fact', budShort, { status: 'archived' })
+
+  // ③ 琐碎消息跳过：寒暄/确认/斜杠命令/极短输入不跑命中检索。
+  check('trivial: 寒暄与确认', inj.isTrivialMessage('好的') && inj.isTrivialMessage('谢谢你') && inj.isTrivialMessage('继续') && inj.isTrivialMessage('ok') && inj.isTrivialMessage('嗯嗯'))
+  check('trivial: 斜杠命令与空白', inj.isTrivialMessage('/compact') && inj.isTrivialMessage('   ') && inj.isTrivialMessage('好'))
+  check('trivial: 真实问题不跳过', !inj.isTrivialMessage('插件更新会不会覆盖我改的代码') && !inj.isTrivialMessage('继续改第三条') && !inj.isTrivialMessage('这个要怎么配置'))
+
+  // ④ 短追问查询改写：过短的追问拼上一句用户消息，独立问题原样返回。
+  const shortQ = inj.rewriteShortQuery('那第二个呢', '语义召回和混合召回有什么区别')
+  check('rewrite: 短追问拼上一句', shortQ.includes('语义召回和混合召回') && shortQ.includes('那第二个呢'), shortQ)
+  const longQ = '帮我看看插件更新会不会覆盖我改的代码'
+  check('rewrite: 独立长句原样返回', inj.rewriteShortQuery(longQ, '上一句话') === longQ)
+  check('rewrite: 无上一句时原样返回', inj.rewriteShortQuery('那第二个呢', '') === '那第二个呢')
+
+  // ⑤ 出厂默认
+  const { CONFIG_DEFAULTS: CD2, factoryDefaultOf: fd2 } = await import('./lib/index.js')
+  check('config: hitMaxChars 出厂默认 1200', CD2.hitMaxChars === 1200 && fd2({ key: 'hitMaxChars' }) === 1200, String(CD2.hitMaxChars))
+  check('config: skipTrivial 出厂默认开', CD2.skipTrivial === true && fd2({ key: 'skipTrivial' }) === true, String(CD2.skipTrivial))
+  check('config: queryRewrite 出厂默认开', CD2.queryRewrite === true && fd2({ key: 'queryRewrite' }) === true, String(CD2.queryRewrite))
+  void DAY2
+}
+
 // 信任门隔离收尾（#64）：env 装回、临时 home 清掉。
 if (savedTestEnvHome === undefined) delete process.env.MEOW_MEMORY_HOME
 else process.env.MEOW_MEMORY_HOME = savedTestEnvHome

@@ -50,7 +50,7 @@ import {
   shortSessionId,
   type DreamConfig,
 } from './dream.js'
-import { buildHitInjection, buildInjection, buildReinjection, clearReinjectPending, isReinjectPending, markAccessed, markReinjectPending, markSearched, readProjectQueried, readSeen, readInjected, releaseSeen } from './inject.js'
+import { buildHitInjection, buildInjection, buildReinjection, clearReinjectPending, isReinjectPending, isTrivialMessage, markAccessed, markReinjectPending, markSearched, readProjectQueried, readSeen, readInjected, releaseSeen } from './inject.js'
 import { migrateLegacy } from './migrate.js'
 import { buildReflectMessage, consecutiveToolSteps, PLUGIN_SOURCE, REFLECT_MARKER, scanTurn } from './reflect.js'
 import { isMeowSource } from './source.js'
@@ -269,6 +269,12 @@ const config = z.object({
   semanticModel: z.string().default('Xenova/bge-small-zh-v1.5'),
   /** 语义路最低余弦分（绝对底线，真正的闸门是相对本轮最高分的比值）。 */
   semanticMinScore: z.number().min(0).max(1).default(0.45),
+  /** 命中注入块的正文字符预算（0=不限）。超预算条目截断并留 memory_read 提示。 */
+  hitMaxChars: z.number().min(0).max(20_000).default(1200),
+  /** 琐碎消息（「好的」「继续」「/命令」）跳过命中链路。 */
+  skipTrivial: z.boolean().default(true),
+  /** 短追问（「那第二个呢」）检索时拼上本会话最后一条用户消息。 */
+  queryRewrite: z.boolean().default(true),
   /** prompt 语言（prompts/<lang>/ 语言包目录名）：决定注入/反思/dream 文案、工具
    *  描述与 BM25 分词的语言。**首次使用建议显式配置**——记忆条目语言必须与 BM25
    *  关键词语言一致，否则检索匹配率崩（详见 README）。zh=内置默认；en 等社区语言包
@@ -494,6 +500,12 @@ interface ResolvedConfig {
   semanticRecall: boolean
   semanticModel: string
   semanticMinScore: number
+  /** 命中注入字符预算（0=不限）。注入期消费（buildHitInjection）。 */
+  hitMaxChars: number
+  /** 琐碎消息跳过命中链路（默认开）。注入期消费。 */
+  skipTrivial: boolean
+  /** 短追问查询改写（默认开）。注入期消费。 */
+  queryRewrite: boolean
   /** undefined = 用户未配置（首次设置引导的触发信号）；运行时语言兜底 zh。 */
   promptLang: string | undefined
   dream: DreamConfig
@@ -536,6 +548,11 @@ function resolveConfig(config: unknown): ResolvedConfig {
     semanticMinScore: typeof c.semanticMinScore === 'number' && Number.isFinite(c.semanticMinScore) && c.semanticMinScore >= 0 && c.semanticMinScore <= 1
       ? c.semanticMinScore
       : 0.45,
+    hitMaxChars: typeof c.hitMaxChars === 'number' && Number.isFinite(c.hitMaxChars) && c.hitMaxChars >= 0
+      ? Math.round(c.hitMaxChars)
+      : 1200,
+    skipTrivial: c.skipTrivial !== false,
+    queryRewrite: c.queryRewrite !== false,
     promptLang: typeof c.promptLang === 'string' && c.promptLang.trim() ? c.promptLang.trim() : undefined,
     dream: {
       enabled: d.enabled ?? true,
@@ -819,7 +836,7 @@ const SETTINGS_SOURCE_WAIT_MS = 250
 // 注册期消费的字段（projectDir/homeDir/enabled/delegate.modelSpec + setPromptLang 的
 // 启动调用）保持冻结：热改需要 dispose+重入，设置页按「需重载」语义对待（#26 同口径）。
 
-const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'hybridRecall', 'rrfK', 'semanticRecall', 'semanticModel', 'semanticMinScore', 'reinject', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
+const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'hitMaxChars', 'skipTrivial', 'queryRewrite', 'hybridRecall', 'rrfK', 'semanticRecall', 'semanticModel', 'semanticMinScore', 'reinject', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
 const LIVE_DREAM_KEYS = ['enabled', 'idleMinutes', 'suppressWindows', 'suppressLeadMinutes', 'checkMinutes', 'timeZone', 'rulesReviewDays'] as const
 
 /** 工作区是否在停用名单（归一后精确匹配）。导出供测试直调。 */
@@ -1856,14 +1873,29 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
           .map((b: { text?: string }) => b.text ?? '')
           .join(' ')
         const db = getDb(ws, resolved.projectDir)
+        // ④ 短追问改写要「上一条真实用户消息」：decision.messages 里上一个含 user 来源
+        // 且不是最后这条的消息（工具轮/子步骤不会造出 user 消息，因此不需要额外过滤）。
+        const users = decision.messages.filter((m: { source?: { kind?: string } }) => m.source?.kind === 'user')
+        const previousUser = users.length >= 2 ? users[users.length - 2] : undefined
+        const previousText = previousUser === undefined
+          ? ''
+          : previousUser.content
+              .filter((b: { type?: string; text?: string }) => b.type === 'text' && typeof b.text === 'string')
+              .map((b: { text?: string }) => b.text ?? '')
+              .join(' ')
         const hit = buildHitInjection(db, ws, sid, text, {
           hitTopK: resolved.hitTopK,
           hitStopwords: resolved.hitStopwords,
           titleMax: resolved.titleMax,
           hybridRecall: resolved.hybridRecall,
+          hitMaxChars: resolved.hitMaxChars,
+          skipTrivial: resolved.skipTrivial,
+          queryRewrite: resolved.queryRewrite,
+          previousText,
         }, resolved.projectDir)
         try {
-          appendFileSync(join(ws, resolved.projectDir, 'dream-debug.log'), `[${new Date().toISOString()}] hit-chain pid=${process.pid} sid=${shortSessionId(sid)} textLen=${text.length} hit=${hit === null ? 'null' : 'yes'}\n`)
+          const trivial = resolved.skipTrivial && isTrivialMessage(text)
+          appendFileSync(join(ws, resolved.projectDir, 'dream-debug.log'), `[${new Date().toISOString()}] hit-chain pid=${process.pid} sid=${shortSessionId(sid)} textLen=${text.length} hit=${hit === null ? 'null' : 'yes'}${trivial ? ' skip=trivial' : ''}${resolved.queryRewrite && text.trim().length <= 8 && previousText !== '' ? ' rewrite=on' : ''} budget=${resolved.hitMaxChars}\n`)
         } catch { /* 日志失败不阻塞 */ }
         if (hit !== null) {
           const rewritten = [...decision.messages]
@@ -2529,7 +2561,7 @@ export { parseModelSpec, REFLECT_DELEGATE_MARKER, REFLECT_DONE_DELEGATE_MARKER, 
 export { collectDreamStates, headerOf, type PersistedSessionLike } from './dream-signal.js'
 export { MemoryDb, memoryDbPath, getDb, closeAllDbs, backupMemoryDb, LEVELS, newId, PROJECT_SUBCATEGORIES, projectList, projectCovers, projectLabel, relativeTime, isGlobalProject, isGlobalScope, globalProjectMarker, GLOBAL_PROJECT_CANON, GLOBAL_PROJECT_CANON_EN } from './db.js'
 export { migrateLegacy } from './migrate.js'
-export { buildHitInjection, buildInjection, buildReinjection, buildProjectSectionText, readSeen, markSearched, markAccessed, readInjected, markInjected, markProjectQueried, readProjectQueried, markWritten, readWritten, markReinjectPending, clearReinjectPending, isReinjectPending, MAX_REINJECT_PROJECTS, MAX_REINJECT_WRITTEN, sessionsFile, getCurrentProject, setCurrentProject, releaseSeen } from './inject.js'
+export { buildHitInjection, buildInjection, buildReinjection, buildProjectSectionText, readSeen, markSearched, markAccessed, readInjected, markInjected, markProjectQueried, readProjectQueried, markWritten, readWritten, markReinjectPending, clearReinjectPending, isReinjectPending, isTrivialMessage, rewriteShortQuery, MAX_REINJECT_PROJECTS, MAX_REINJECT_WRITTEN, sessionsFile, getCurrentProject, setCurrentProject, releaseSeen } from './inject.js'
 export { buildReflectMessage, consecutiveToolSteps, scanTurn } from './reflect.js'
 export { tokenize, stemEn, search, hybridSearch, keywordHitScore, findSimilar, topicDrift, recencyWeight, decayWeight, salience, salienceHalfLife } from './bm25.js'
 export { DEFAULT_SEMANTIC_MODEL, BGE_QUERY_INSTRUCTION, poolingForModel, queryTextOf, semanticTextOf, hashSemanticText, cosineSimilarity, encodeVector, decodeVector, createVectorStore, fuseRankings, type SemanticRank, type VectorStore } from './semantic.js'

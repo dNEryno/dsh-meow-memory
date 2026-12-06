@@ -27,9 +27,55 @@ export interface InjectOptions {
   hitStopwords?: string[]
   /** 混合召回（#N）：命中链路衰减改平滑 salience——与 memory_search 同口径，默认关。 */
   hybridRecall?: boolean
+  /** 命中注入块的正文字符预算（0=不限）。超预算的条目截断并留 memory_read 提示：
+   *  命中条目长度参差不齐（库内 lesson 平均 266 字、最长 1300+），hitTopK=2 时理论上
+   *  能一次塞进 2600 字——每轮都付，长期看是纯浪费。默认 1200。 */
+  hitMaxChars?: number
+  /** 上一条真实用户消息：短追问查询改写用（空=不启用改写）。 */
+  previousText?: string
+  /** 琐碎消息跳过命中链路（默认 false，调用方按配置传）。 */
+  skipTrivial?: boolean
+  /** 短追问查询改写（默认 false，调用方按配置传）。 */
+  queryRewrite?: boolean
 }
 
-const DEFAULT_OPTS: InjectOptions = { hitTopK: 2, titleMax: 40, profileMax: 0 }
+const DEFAULT_OPTS: InjectOptions = { hitTopK: 2, titleMax: 40, profileMax: 0, hitMaxChars: 1200 }
+
+/** 琐碎消息判定（命中链路跳过用）：「好的」「继续」「嗯」这类确认/寒暄、斜杠命令、
+ *  纯标点或单字输入——它们不携带任何检索意图，跑一遍全库打分只会白烧 CPU，
+ *  偶尔还会因为「好」这类高频字撞出无关命中。精确整句匹配，不做包含判断
+ *  （「继续改第三条」是真实指令，必须照常检索）。 */
+const TRIVIAL_REPLIES = new Set([
+  '好', '好的', '好哒', '好滴', '行', '行吧', '可以', '好吧', '嗯', '嗯嗯', '哦', '噢', '喔',
+  'ok', 'okay', 'ok了', '收到', '知道了', '明白', '明白了', '了解', '懂了',
+  '谢谢', '谢谢你', '谢了', '多谢', '感谢', '继续', '继续吧', '接着来', '再来', '往下',
+  '对', '是的', '没错', '不用了', '没了', '没有了', '先这样', '就这样', '知道了谢谢',
+  '哈哈哈', '哈哈', '笑死', '在吗', '在不在', 'test', '测试',
+])
+
+export function isTrivialMessage(text: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed === '') return true
+  if (trimmed.startsWith('/')) return true // 斜杠命令：不是自然语言检索意图
+  const bare = trimmed.replace(/[\s。，、！？…~—·,.!?~]+/g, '')
+  if (bare.length <= 1) return true // 单字或纯标点
+  return TRIVIAL_REPLIES.has(bare.toLowerCase())
+}
+
+/** 短追问查询改写：把「那第二个呢」「这个再改改」这类脱离上文的指代句，拼上本轮
+ *  之前的最后一条真实用户消息，检索才有足够的词面/语义信号。仅当本句很短
+ *  （去空白后 ≤8 字或分词后 ≤2 个词）且上一句存在时启用；独立完整的问题原样返回，
+ *  绝不因为历史而漂移。返回的串只用于检索，不改写用户消息本身。 */
+export function rewriteShortQuery(text: string, previousText: string): string {
+  const current = text.trim()
+  const previous = previousText.trim()
+  if (previous === '' || current === '') return current
+  const bare = current.replace(/[\s。，、！？…~—·,.!?~]+/g, '')
+  const tokens = tokenize(current)
+  if (bare.length > 8 && tokens.length > 2) return current // 自身已够长，保持原样
+  const context = previous.length > 60 ? previous.slice(0, 60) : previous
+  return `${context} ${current}`
+}
 
 export function sessionsFile(workspace: string, sessionId: string, dir = '.dsh-meow'): string {
   // 会话 id 可能含 Windows 文件名非法字符（#56：飞书桥 lark-link:dm:…:0 的冒号）——
@@ -584,7 +630,7 @@ function hitQuery(
     && !seenState.injected.includes(r.id), // 已注入先排除再截断（#67）：先 hitTopK 后过滤，
   ) // top-K 被旧命中占满时本轮会颗粒无收，注入数恒低于上限
   if (hitRows.length === 0) return []
-  const query = userText.slice(0, 500)
+  const query = (o.queryRewrite === true ? rewriteShortQuery(userText, o.previousText ?? '') : userText).slice(0, 500)
   const docs = toDocs(hitRows).map((d) => ({
     ...d,
     // 匹配面 = 条目关键词（LLM 提取或自动 bigram；无关键词的旧条目回退内容前 100 字）。
@@ -619,27 +665,52 @@ export function buildHitInjection(
   dir = '.dsh-meow',
 ): { text: string; injectedIds: string[] } | null {
   const o = { ...DEFAULT_OPTS, ...opts }
+  // ③ 琐碎消息（「好的」「继续」「/compact」）没有检索意图：跑一遍全库打分是纯浪费，
+  // 还可能被「好」这类高频字撞出无关命中。
+  if (o.skipTrivial === true && isTrivialMessage(userText)) return null
   const fresh = hitQuery(db, workspace, sessionId, userText, o, dir)
   if (fresh.length === 0) return null
   const lines = [keyedValue('labels', 'inject.hitHeader')]
+  // ② 字符预算：注入块每轮都付 token，而条目长度参差（lesson 平均 266 字、最长 1300+）。
+  // 超预算的条目按可用余量截断，并在原处留下 memory_read 取全文的提示——记忆不丢，
+  // 只是不在这一轮全量展示。预算 0 = 旧行为（不限长）。
+  const budget = Number.isInteger(o.hitMaxChars) && (o.hitMaxChars as number) > 0 ? (o.hitMaxChars as number) : 0
+  let used = lines[0].length
+  const included: typeof fresh = []
   for (const h of fresh) {
     // 原文视图：归属 + 完整 id + 绝对/相对时间戳（记忆时间戳=updated_at 最后更新时间；无时间戳不显示），第二行完整内容。
     const proj = projectLabel(h.project)
     const time = h.updated_at
       ? ` ${new Date(h.updated_at).toISOString().slice(0, 16).replace('T', ' ')} [${relativeTime(h.updated_at)}]`
       : ''
-    lines.push(`[${proj} : ${h.level}] [${h.id}]${time}`)
-    lines.push(h.content)
+    const head = `[${proj} : ${h.level}] [${h.id}]${time}`
+    if (budget > 0 && used + head.length >= budget) break // 连标题行都放不下：剩余条目留到下次
+    let body = h.content
+    if (budget > 0) {
+      const room = budget - used - head.length - 1
+      if (room <= 0) break
+      if (body.length > room) {
+        const hint = `…（已截断，完整内容用 memory_read 读 ${h.id}）`
+        body = body.slice(0, Math.max(0, room - hint.length)) + hint
+      }
+    }
+    lines.push(head)
+    lines.push(body)
     lines.push('')
+    used += head.length + body.length + 2
+    included.push(h)
   }
+  if (lines.length === 1) return null // 预算太小，一条都放不下
   lines.push(lbl('inject.boundary')) // #115：命中块同样贴在用户消息前，同款边界
   const text = lines.join('\n').trimEnd()
-  const ids = fresh.map((h) => h.id)
+  // 只有真正写进本文的条目才算「已见」与「用过」——被预算挤掉的留到下一轮命中，
+  // 不能因为算过一遍分就永久标记为已见（那会让它们在本次会话里彻底沉默）。
+  const ids = included.map((h) => h.id)
   markInjected(workspace, sessionId, ids, dir)
   // #91：注入=使用。自动注入是记忆进入上下文的主路径，此前只有 memory_search
   // 计数——hit_count/last_accessed_at 的冷热信号接在错误事件上（被搜过≠被用过，
   // 编辑≠使用）。首轮快照注入刻意不计：全量一过没有区分度，只会淹没信号。
-  for (const h of fresh) db.bumpHit(h.level as Parameters<MemoryDb['bumpHit']>[0], h.id)
+  for (const h of included) db.bumpHit(h.level as Parameters<MemoryDb['bumpHit']>[0], h.id)
   return { text, injectedIds: ids }
 }
 
