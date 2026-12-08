@@ -3813,6 +3813,32 @@ rmSync(wsNoDb, { recursive: true, force: true })
     const noisePool = ['strong', 'weak', 'noise1', 'noise2', 'noise3'].map((id) => ({ id, level: 'lesson', content: id, importance: 2, updated_at: now }))
     const guarded = sem.fuseRankings(strongLex, noisySemantic, { rrfK: 60, k: 5, minSemantic: 0.45, relSemantic: 1.0, semWeight: 0.5, pool: noisePool })
     check('fuse: 词法强命中不被语义噪声顶下去', guarded[0].id === 'strong', JSON.stringify(guarded.map((h) => h.id)))
+
+    // 4d) top1 保护：实测蜂巢 552 断言，语义融合改 top1 38 次、35 次改错方向，而纯词法 top1 本身 547/552 正确。
+    // 因此：词法分够强时语义一律不许动 top1；只有词法弱时才允许语义补位，且要绝对分与领先幅度都够。
+    const guardLex = [
+      { id: 'real', level: 'topic', title: null, content: '词法命中', importance: 2, updated_at: now, score: 3.2 },
+      { id: 'second', level: 'topic', title: null, content: '词法次命中', importance: 2, updated_at: now, score: 0.4 },
+    ]
+    const decoys = Array.from({ length: 10 }, (_, i) => `d${i + 1}`)
+    const guardPool = ['real', 'second', ...decoys].map((id) => ({ id, level: 'topic', content: id, importance: 2, updated_at: now }))
+    // 词法第一名在语义路只排第 11：权重压过它需要 semWeight 足够大，此时正是「该不该换 top1」的关键。
+    const semWithDecoys = (topScore, realScore) => [
+      { id: 'd1', score: topScore },
+      ...decoys.slice(1).map((id, i) => ({ id, score: topScore - 0.002 * (i + 1) })),
+      { id: 'real', score: realScore },
+    ]
+    const guardOpts = { rrfK: 60, k: 6, minSemantic: 0.45, relSemantic: 0.5, semWeight: 20, pool: guardPool }
+    const strongLexStrongSem = sem.fuseRankings(guardLex, semWithDecoys(0.95, 0.70), guardOpts)
+    check('fuse: 词法强命中时语义再强也不换 top1', strongLexStrongSem[0].id === 'real', JSON.stringify(strongLexStrongSem.map((h) => h.id)))
+    const weakLex = [
+      { id: 'real', level: 'topic', title: null, content: '词法弱命中', importance: 2, updated_at: now, score: 0.3 },
+      { id: 'second', level: 'topic', title: null, content: '词法更弱', importance: 2, updated_at: now, score: 0.1 },
+    ]
+    const weakLexStrongSem = sem.fuseRankings(weakLex, semWithDecoys(0.95, 0.40), guardOpts)
+    check('fuse: 词法弱时允许语义补位 top1', weakLexStrongSem[0].id === 'd1', JSON.stringify(weakLexStrongSem.map((h) => h.id)))
+    const weakLexWeakSem = sem.fuseRankings(weakLex, semWithDecoys(0.55, 0.40), guardOpts)
+    check('fuse: 词法弱且语义不强时保留词法 top1', weakLexWeakSem[0].id === 'real', JSON.stringify(weakLexWeakSem.map((h) => h.id)))
   }
 
   // 5) 出厂默认：语义召回关、模型名固定

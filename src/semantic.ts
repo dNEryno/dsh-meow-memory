@@ -213,13 +213,19 @@ export interface SemanticRank {
 export function fuseRankings<T extends { id: string; level?: string; title?: string | null; content?: string; importance?: number; updated_at?: number }>(
   lexical: Array<RankedHit & { explain?: NonNullable<RankedHit['explain']> }>,
   semantic: SemanticRank[],
-  opts: { rrfK?: number; k?: number; minSemantic?: number; semWeight?: number; relSemantic?: number; pool?: Iterable<T> } = {},
+  opts: { rrfK?: number; k?: number; minSemantic?: number; semWeight?: number; relSemantic?: number; top1OverrideMin?: number; top1OverrideMargin?: number; protectLexicalTopMin?: number; pool?: Iterable<T> } = {},
 ): Array<RankedHit & { explain: NonNullable<RankedHit['explain']> & { semantic: number } }> {
   const rrfK = opts.rrfK ?? 60
   const k = opts.k ?? lexical.length
   const absMin = opts.minSemantic ?? 0.45
   const relMin = opts.relSemantic ?? 0.9
   const semWeight = opts.semWeight ?? 0.5
+  // 实测（蜂巢 552 断言，2026-12-08）：融合改 top1 共 38 次，其中 35 次改错方向；词法 top1 本身 547/552 正确。
+  // 结论：词法分够强时语义一律不许动 top1；只有词法弱（短查询/同义改写）才允许语义补位，
+  // 且补位还需绝对分与领先幅度都够。
+  const top1Min = opts.top1OverrideMin ?? 0.6
+  const top1Margin = opts.top1OverrideMargin ?? 0.15
+  const protectLexMin = opts.protectLexicalTopMin ?? 1
   const byId = new Map<string, RankedHit & { explain?: NonNullable<RankedHit['explain']> }>()
   for (const hit of lexical) byId.set(hit.id, hit)
   const poolById = new Map<string, T>()
@@ -273,6 +279,23 @@ export function fuseRankings<T extends { id: string; level?: string; title?: str
     } as RankedHit & { explain: NonNullable<RankedHit['explain']> & { semantic: number }; _rrf: number }
   })
   fused.sort((a, b) => b._rrf - a._rrf || a.updated_at - b.updated_at || (a.id < b.id ? -1 : 1))
+
+  // top1 保护：词法第一名只有在「语义分明显更高」时才让位。
+  const lexTopId = lexical.length > 0 ? lexical[0].id : undefined
+  if (lexTopId !== undefined) {
+    const lexTopSem = semScore.get(lexTopId) ?? 0
+    const lexTopScore = lexical[0].score ?? 0
+    const semTop = ordered.length > 0 ? ordered[0] : undefined
+    const weakOverride = semTop !== undefined && semTop.id !== lexTopId
+      && (lexTopScore >= protectLexMin || semTop.score < top1Min || semTop.score - lexTopSem < top1Margin)
+    if (weakOverride) {
+      const idx = fused.findIndex((hit) => hit.id === lexTopId)
+      if (idx > 0) {
+        const [top] = fused.splice(idx, 1)
+        fused.unshift(top)
+      }
+    }
+  }
   return fused.slice(0, k).map((hit) => {
     const { _rrf, ...rest } = hit as typeof hit & { _rrf: number }
     return rest
