@@ -7,6 +7,8 @@
 - inject.aboutYou: Sobre você
 - inject.aboutUser: Sobre o usuário
 - inject.rules: Princípios de design
+- inject.todoSection: Pendências do projeto
+- inject.indexHint: (entradas terminadas em [id8] são resumidas; use memory_read com esse id para o texto completo)
 - inject.guide: Guia de memória
 - inject.guideSearchLine: Use memory_search quando precisar de algo (query é obrigatória, nunca pesquise vazio) e memory_read para ler uma entrada por completo.
 - inject.guideProjectLine: Quando uma tarefa envolver um projeto, comece com memory_project para obter o panorama do projeto (passe o nome do projeto, ele não pode ficar vazio) — é assim que você obtém a compreensão do projeto inteiro.

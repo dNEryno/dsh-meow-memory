@@ -150,6 +150,24 @@ function makeHitKeep(stopwords: ReadonlySet<string>): (ts: string[]) => string[]
     ts.filter((t) => t.length >= 2 && !/^\d{1,2}$/.test(t) && !ZH_HIT_STOPWORDS.has(t) && !expanded.has(t))
 }
 
+/** 命中链路的「实际命中了哪些 token」（2026-12-08 注入相关性闸门用）。
+ *  与 keywordHitScore 两侧同滤（makeHitKeep），保证闸门看到的命中面与打分完全一致；
+ *  返回去重后的 token 列表（不含顺序语义）。 */
+export function matchedHitTokens(query: string, surface: string, stopwords: string[] = []): string[] {
+  const keep = makeHitKeep(new Set(stopwords))
+  const q = new Set(keep(tokenize(query)))
+  if (q.size === 0) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const t of keep(tokenize(surface))) {
+    if (q.has(t) && !seen.has(t)) {
+      seen.add(t)
+      out.push(t)
+    }
+  }
+  return out
+}
+
 // Porter stemmer（Porter 1980 原始算法，零依赖移植）。词干只用于匹配，不入库、不展示，
 // 所以"cach"这类非词形态无所谓——两侧同函数即可命中。
 const PORTER_STEP2: Record<string, string> = {
@@ -290,6 +308,9 @@ export interface RankedHit {
   importance: number
   updated_at: number
   score: number
+  /** 词法覆盖率 = 命中 token 数 / min(条目 token 数, 查询 token 数)，[0,1]。
+   *  2026-12-08 注入相关性闸门用：语义分低且覆盖率也低 → 判为无关注入。 */
+  coverage?: number
   /** 分项得分（#51，explain=true 时才有）：bm25=关键词原始分、importance=条目重要度、
    *  recencyWeight=艾宾浩斯权重（importance≥3 或分数贴近榜首时不衰减，恒 1）、
    *  score=最终分（bm25 × recencyWeight）。状态过滤（active/stale）是检索前的二值
@@ -308,8 +329,6 @@ export interface RankedHit {
     decay?: number
     /** 语义召回：本条与查询的余弦相似度（语义路关闭时不产出）。 */
     semantic?: number
-    /** 精排：交叉编码给出的「有没有回答问题」置信度（精排关闭或不可用时无此字段）。 */
-    rerank?: number
   }
 }
 
@@ -649,6 +668,7 @@ export function keywordHitScore(query: string, docs: Doc[], opts: SearchOptions 
       importance: docs[di].importance,
       updated_at: docs[di].updated_at,
       score: raw[di] * coverage * w * impW * (titleHit ? 1.2 : 1),
+      coverage: Math.round(coverage * 1000) / 1000,
     })
   }
   out.sort((a, b) => b.score - a.score)

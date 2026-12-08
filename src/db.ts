@@ -213,6 +213,17 @@ export function memoryDbPath(workspace: string, dir = '.dsh-meow'): string {
   return join(workspace, dir, 'memory.db')
 }
 
+export interface Slots {
+  scene?: string
+  voice?: string
+  who?: string
+  where?: string
+  when?: string
+  mood?: string
+  prop?: string
+  action?: string
+}
+
 export class MemoryDb {
   private db: DatabaseSync
   private readonly path: string
@@ -286,7 +297,191 @@ export class MemoryDb {
       skip_inject INTEGER NOT NULL DEFAULT 0,
       skip_write INTEGER NOT NULL DEFAULT 0
     )`)
+    // 别名层（2026-12-08，评测 o051i-1）：「指南＝光幕」这类等价实体，字面检索会漏召/假命中。
+    // 双向登记实体与别名，检索时把 query 扩词（不新增召回单元，只扩词面）。
+    this.db.exec(`CREATE TABLE IF NOT EXISTS aliases (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity TEXT NOT NULL,
+      alias TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      UNIQUE(entity, alias)
+    )`)
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_aliases_alias ON aliases(alias)')
+    // 场景槽位（2026-12-08，评测 o051i：按章存 ≠ 同场景；情绪槽位与归属在散文里看不见）。
+    // 六槽位字段化：谁/哪/何时/情绪/道具/发生了啥 各占一列，检索按字段匹配，
+    // 不再把整章散文塞进一个关键词堆。老库不动数据，缺行按「无槽位」处理。
+    this.db.exec(`CREATE TABLE IF NOT EXISTS memory_slots (
+      memory_id TEXT PRIMARY KEY,
+      scene TEXT,
+      voice TEXT,
+      who TEXT,
+      where_ctx TEXT,
+      when_ctx TEXT,
+      mood TEXT,
+      prop TEXT,
+      action TEXT,
+      updated_at INTEGER NOT NULL
+    )`)
+    // 老库补列：memory_slots 先建的表没有 voice（归属槽位，2026-12-08 加），
+    // 直接 CREATE TABLE IF NOT EXISTS 不会补列，必须显式 ALTER。
+    {
+      const cols = new Set(
+        (this.p('PRAGMA table_info(memory_slots)').all() as Array<{ name: string }>).map((c) => c.name),
+      )
+      if (cols.size > 0 && !cols.has('voice')) this.db.exec('ALTER TABLE memory_slots ADD COLUMN voice TEXT')
+    }
+    // 待审队列（v0.33.10）：上一版只写了 tools.ts 的调用、没写这张表与三个方法，
+    // 结果 memory_pending 一调 insertPending 就 TypeError（2026-12-08 实测）。
+    this.db.exec(`CREATE TABLE IF NOT EXISTS pending_ops (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at INTEGER NOT NULL,
+      session_id TEXT,
+      kind TEXT NOT NULL,
+      level TEXT,
+      target_id TEXT NOT NULL,
+      payload TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      last_seen_at INTEGER NOT NULL DEFAULT 0,
+      seen_count INTEGER NOT NULL DEFAULT 1
+    )`)
     this.upgrade()
+  }
+
+  /** 入队一条待审动作，返回队列项 id（memory_update/memory_merge 的 queued 字段）。 */
+  insertPending(o: {
+    kind: string
+    level?: string | null
+    targetId: string
+    payload?: unknown
+    sessionId?: string | null
+  }): number {
+    // 同一 (kind, target_id) 只留一条未处理项：2026-12-08 实测 dream 反复入队同一目标，
+    // 89 条队列里只有 64 件不同的事（最多重复 3 次）。重复入队用最新 payload 覆盖、
+    // 复用原 id，队列不再只增不减，也不会同一动作被审批两次。
+    const now = Date.now()
+    const payload = JSON.stringify(o.payload ?? {})
+    const dup = this.p(
+      `SELECT id FROM pending_ops WHERE status = 'pending' AND kind = ? AND target_id = ? ORDER BY id LIMIT 1`,
+    ).get(o.kind, o.targetId) as { id: number } | undefined
+    if (dup !== undefined) {
+      // A 方案（2026-12-08 用户拍板）：created_at 只在首次入队时写死，重复提案只刷新
+      // last_seen_at 并 +1 计数——否则 dream 反复提案会把 created_at 一路刷新，队列
+      // 永远不过期（实测 89 条队列里只有 64 件不同的事，最旧的也是「刚刚」）。
+      this.p(`UPDATE pending_ops SET last_seen_at = ?, seen_count = seen_count + 1, session_id = ?, level = ?, payload = ? WHERE id = ?`)
+        .run(now, o.sessionId ?? null, o.level ?? null, payload, dup.id)
+      return dup.id
+    }
+    const info = this.p(
+      `INSERT INTO pending_ops (created_at, last_seen_at, seen_count, session_id, kind, level, target_id, payload, status)
+       VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'pending')`,
+    ).run(now, now, o.sessionId ?? null, o.kind, o.level ?? null, o.targetId, payload)
+    return Number(info.lastInsertRowid)
+  }
+
+  /** status=null 取全部（approve 时按 id 找项），否则只取该状态。 */
+  listPending(status: string | null): Array<{
+    id: number
+    created_at: number
+    session_id: string | null
+    kind: string
+    level: string | null
+    target_id: string
+    payload: string | null
+    status: string
+    last_seen_at: number
+    seen_count: number
+  }> {
+    const sql = status === null
+      ? 'SELECT * FROM pending_ops ORDER BY id'
+      : 'SELECT * FROM pending_ops WHERE status = ? ORDER BY id'
+    return (status === null ? this.p(sql).all() : this.p(sql).all(status)) as Array<{
+      id: number
+      created_at: number
+      session_id: string | null
+      kind: string
+      level: string | null
+      target_id: string
+      payload: string | null
+      status: string
+    }>
+  }
+
+  setPendingStatus(id: number, status: string): boolean {
+    return this.p('UPDATE pending_ops SET status = ? WHERE id = ?').run(status, id).changes > 0
+  }
+
+  /** 过期回收：把「连续 maxAgeMs 没再被提起」的 pending 标 expired（懒清理，工具 list 时先跑）。
+   *  判据是 last_seen_at 而非 created_at（2026-12-08 A 方案）：一直在被重复提案的条目
+   *  说明整理轮仍认为没处理完，不该因为它「老」就被静默收走；只有彻底没人再提的才回收。 */
+  expirePending(maxAgeMs = 7 * 24 * 3600 * 1000): number {
+    return this.p(
+      `UPDATE pending_ops SET status = 'expired' WHERE status = 'pending' AND COALESCE(NULLIF(last_seen_at, 0), created_at) < ?`,
+    ).run(Date.now() - maxAgeMs).changes
+  }
+
+  /** 登记实体↔别名（幂等）；返回新增条数。检索侧 expandQueryByAliases 消费。 */
+  addAliases(entity: string, aliases: string[]): number {
+    const e = entity.trim()
+    if (!e) return 0
+    let added = 0
+    for (const raw of aliases) {
+      const a = raw.trim()
+      if (!a || a === e) continue
+      added += this.p('INSERT OR IGNORE INTO aliases (entity, alias, created_at) VALUES (?, ?, ?)').run(e, a, Date.now()).changes
+    }
+    return added
+  }
+
+  allAliases(): Array<{ entity: string; alias: string }> {
+    return this.p('SELECT entity, alias FROM aliases').all() as Array<{ entity: string; alias: string }>
+  }
+
+  /** 写入/覆盖某条记忆的场景与六槽位（字段级，禁止把槽位硬拼进正文）。 */
+  setSlots(memoryId: string, slots: Slots): void {
+    const s = (v: string | undefined): string | null => (v === undefined || v.trim() === '' ? null : v.trim())
+    this.p(`INSERT INTO memory_slots (memory_id, scene, voice, who, where_ctx, when_ctx, mood, prop, action, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(memory_id) DO UPDATE SET scene=excluded.scene, voice=excluded.voice, who=excluded.who,
+        where_ctx=excluded.where_ctx, when_ctx=excluded.when_ctx, mood=excluded.mood, prop=excluded.prop,
+        action=excluded.action, updated_at=excluded.updated_at`)
+      .run(memoryId, s(slots.scene), s(slots.voice), s(slots.who), s(slots.where), s(slots.when), s(slots.mood), s(slots.prop), s(slots.action), Date.now())
+  }
+
+  slotsOf(memoryId: string): Slots | undefined {
+    const r = this.p('SELECT scene, voice, who, where_ctx, when_ctx, mood, prop, action FROM memory_slots WHERE memory_id = ?').get(memoryId) as
+      | { scene: string | null; voice: string | null; who: string | null; where_ctx: string | null; when_ctx: string | null; mood: string | null; prop: string | null; action: string | null }
+      | undefined
+    if (r === undefined) return undefined
+    return {
+      scene: r.scene ?? undefined,
+      voice: r.voice ?? undefined,
+      who: r.who ?? undefined,
+      where: r.where_ctx ?? undefined,
+      when: r.when_ctx ?? undefined,
+      mood: r.mood ?? undefined,
+      prop: r.prop ?? undefined,
+      action: r.action ?? undefined,
+    }
+  }
+
+  allSlots(): Map<string, Slots> {
+    const rows = this.p('SELECT memory_id, scene, voice, who, where_ctx, when_ctx, mood, prop, action FROM memory_slots').all() as Array<{
+      memory_id: string; scene: string | null; voice: string | null; who: string | null; where_ctx: string | null; when_ctx: string | null; mood: string | null; prop: string | null; action: string | null
+    }>
+    const out = new Map<string, Slots>()
+    for (const r of rows) {
+      out.set(r.memory_id, {
+        scene: r.scene ?? undefined,
+        voice: r.voice ?? undefined,
+        who: r.who ?? undefined,
+        where: r.where_ctx ?? undefined,
+        when: r.when_ctx ?? undefined,
+        mood: r.mood ?? undefined,
+        prop: r.prop ?? undefined,
+        action: r.action ?? undefined,
+      })
+    }
+    return out
   }
 
   /** 幂等升级：缺列补列；旧 UUID id 按 created_at 重排为时间前缀 id；
@@ -336,6 +531,18 @@ export class MemoryDb {
     if (wCols.has('dream_pending')) {
       this.db.exec(`UPDATE windows SET dream_owner = 'legacy-pending', dream_started_at = 0, dream_progress_at = 0, dream_group_idx = 0, dream_T = last_event_time WHERE dream_pending = 1 AND dream_owner IS NULL`)
     }
+    // pending_ops（2026-12-08 A 方案）：补 last_seen_at / seen_count，存量行回填
+    // last_seen_at = created_at（老行只被提案过一次，无法还原真实最近出现时间）。
+    const pCols = new Set(
+      (this.p('PRAGMA table_info(pending_ops)').all() as Array<{ name: string }>).map((c) => c.name),
+    )
+    for (const [col, ddl] of [
+      ['last_seen_at', 'INTEGER NOT NULL DEFAULT 0'],
+      ['seen_count', 'INTEGER NOT NULL DEFAULT 1'],
+    ] as const) {
+      if (!pCols.has(col)) this.db.exec(`ALTER TABLE pending_ops ADD COLUMN ${col} ${ddl}`)
+    }
+    this.db.exec(`UPDATE pending_ops SET last_seen_at = created_at WHERE last_seen_at IS NULL OR last_seen_at = 0`)
     // dream_skip 表：v0.30.0 起升级为「记忆参与门控」（issue #38）——原有「跳过 dream」
     // 语义显式化为 skip_dream 列，新增 skip_inject / skip_write。老库补列：存量行的
     // 语义就是「跳过 dream」（旧行仅在该语义下产生），skip_dream 补默认 1 正确。

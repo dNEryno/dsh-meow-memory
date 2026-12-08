@@ -10,6 +10,7 @@
 
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { appendFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
 import { findSimilar, search, tokenize, type RankedHit, type SimilarHit } from './bm25.js'
 import { fuseRankings, semanticTextOf, cosineSimilarity, type SemanticRank } from './semantic.js'
@@ -211,6 +212,39 @@ const DEDUP_THRESHOLD = 0.8
  *  依据：bge-small-zh 在本库 active 内部的最近邻中位是 0.81、≥0.95 只占 0.2%、
  *  ≥0.90 只占 4.8%——0.95 是「几乎同一句话」的安全线。字面那条只是防呆下限
  *  （0.35，够低，允许完全换措辞；又不至于把「同主题的另一件事」合掉）。 */
+/**
+ * 别名扩词（2026-12-08 评测 o051i-1）：query 里出现别名 → 补实体；出现实体 → 补别名。
+ * 只扩词面、不改召回单元；上限 maxExtra 防止 query 被扩成噪声。
+ */
+export function parseAliasList(input: string): string[] {
+  const t = input.trim()
+  if (t === '') return []
+  if (t.startsWith('[')) {
+    try {
+      const v: unknown = JSON.parse(t)
+      if (Array.isArray(v)) return v.map((x) => String(x))
+    } catch {
+      // 不是合法 JSON 就落回分隔符解析
+    }
+  }
+  return t.split(/[,，、;；]/).map((x) => x.trim()).filter((x) => x.length > 0)
+}
+
+export function expandQueryByAliases(query: string, pairs: Array<{ entity: string; alias: string }>, maxExtra = 12): string {
+  const q = query.toLowerCase()
+  if (q.length === 0 || pairs.length === 0) return query
+  const extras: string[] = []
+  for (const { entity, alias } of pairs) {
+    const e = entity.toLowerCase()
+    const a = alias.toLowerCase()
+    if (e.length === 0 || a.length === 0) continue
+    if (q.includes(a) && !q.includes(e)) extras.push(entity)
+    else if (q.includes(e) && !q.includes(a)) extras.push(alias)
+    if (extras.length >= maxExtra) break
+  }
+  return extras.length === 0 ? query : `${query} ${extras.join(' ')}`
+}
+
 const SEMANTIC_DEDUP_SCORE = 0.95
 const SEMANTIC_DEDUP_LITERAL = 0.35
 /** 写入侧判重的精排门槛（#rerank）：余弦这条线在 0.90~0.95 段彻底分不开——真重复
@@ -424,6 +458,28 @@ function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): 
           ],
           description: T('memory_remember.param.keywords'),
         },
+        entity: { type: 'string', description: '实体名（配 aliases 用）：如「指南」；省略则取第一个关键词。' },
+        aliases: {
+          anyOf: [
+            { type: 'array', items: { type: 'string' } },
+            { type: 'string' },
+          ],
+          description: '该实体的等价叫法（如「光幕、界面、词条」）。登记后检索时双向扩词。',
+        },
+        scene: { type: 'string', description: '场景名（同一章含多个场景时，按场景各写一条 topic，而不是把整章塞进一条）。存为字段，不拼进正文。' },
+        slots: {
+          type: 'object',
+          description: '槽位：voice/who/where/when/mood/prop/action。voice=这句话是谁说的（叙述者推断写「叙述者」）；情绪写清是谁的情绪（如「温迪：悲伤→坚定」）；省略则该槽位视为未记录。',
+          properties: {
+            voice: { type: 'string' },
+            who: { type: 'string' },
+            where: { type: 'string' },
+            when: { type: 'string' },
+            mood: { type: 'string' },
+            prop: { type: 'string' },
+            action: { type: 'string' },
+          },
+        },
       },
     },
     output: {
@@ -439,23 +495,28 @@ function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): 
           keywords: { type: 'array', items: { type: 'string' }, description: T('memory_remember.out.keywords') },
           project: { type: 'string', description: T('memory_remember.out.project') },
           dfHint: { type: 'string', description: '高频词提醒（#126 写入侧）：关键词在活跃库中占比过高时的改词建议' },
+          aliases: { type: 'number', description: '本次新登记的别名条数（0/省略=没新增）' },
+          warn: { type: 'array', items: { type: 'string' }, description: '写侧提示（不阻断，建议按提示补 scene/voice）' },
         },
       },
       render: (_args, value) => {
-        const v = value as { level?: unknown; merged?: unknown; id?: unknown; keywords?: unknown; project?: unknown; dfHint?: unknown }
+        const v = value as { level?: unknown; merged?: unknown; id?: unknown; keywords?: unknown; project?: unknown; dfHint?: unknown; warn?: unknown }
         const kw = Array.isArray(v.keywords) && v.keywords.length > 0 ? `关键词：${v.keywords.join(' / ')}。` : ''
         const proj = typeof v.project === 'string' ? `项目：${v.project}。` : ''
         const hint = typeof v.dfHint === 'string' ? ` ${v.dfHint}` : ''
         const head = v.merged ? '✅ 已合并到已有条目' : '✅ 记忆已写入'
+        // 写侧提示必须进渲染文本：只放结构化字段，模型在对话里看不到（等同没提示）。
+        const warns = Array.isArray(v.warn) ? v.warn.filter((x): x is string => typeof x === 'string') : []
+        const warnText = warns.length > 0 ? `\n\n⚠ 建议补写：\n${warns.map((w) => `- ${w}`).join('\n')}` : ''
         return [{
           type: 'text' as const,
-          text: `${head}（${String(v.level ?? 'fact')}${typeof v.id === 'string' ? `，id=${v.id}` : ''}）。${proj}${kw}无需重复调用本工具。${hint}`,
+          text: `${head}（${String(v.level ?? 'fact')}${typeof v.id === 'string' ? `，id=${v.id}` : ''}）。${proj}${kw}无需重复调用本工具。${hint}${warnText}`,
         }]
       },
     },
     async execute(args: unknown, exec: ToolRunContext) {
       refuseOrThrow('write', exec)
-      const parsed = args as { content?: unknown; level?: unknown; project?: unknown; subcategory?: unknown; goal?: unknown; importance?: unknown; corrected?: unknown; keywords?: unknown }
+      const parsed = args as { content?: unknown; level?: unknown; project?: unknown; subcategory?: unknown; goal?: unknown; importance?: unknown; corrected?: unknown; keywords?: unknown; entity?: unknown; aliases?: unknown }
       const content = typeof parsed.content === 'string' ? parsed.content.trim() : ''
       // 四必填：缺失逐个报错并引导重填（用户拍板 2026-08-19）。
       if (content.length === 0) throw new Error(L('remember.error.content'))
@@ -499,6 +560,38 @@ function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): 
       const source_session = sessionIdOf(exec)
       // 锚定当前 project：带 project 参数的 memory 调用更新会话状态（命中检索用它）；"全局"与多项目（逗号分隔）不锚定。
       if (project && !isGlobalProject(project) && !project.includes(',')) setCurrentProject(workspace, source_session ?? 'unknown', project, dir)
+      // 别名登记（别名层）：与记忆写入解耦，即使本条被合并也照样登记。
+      let aliasAdded = 0
+      if (parsed.aliases !== undefined) {
+        const raw = typeof parsed.aliases === 'string' ? parseAliasList(parsed.aliases) : Array.isArray(parsed.aliases) ? parsed.aliases : []
+        const list = raw.map((x) => String(x)).filter((x) => x.trim().length > 0)
+        const entity = typeof parsed.entity === 'string' && parsed.entity.trim().length > 0 ? parsed.entity.trim() : (keywords[0] ?? '')
+        if (entity.length > 0 && list.length > 0) aliasAdded = db.addAliases(entity, list)
+      }
+      // 场景/六槽位（评测 o051i）：只收非空字符串，整条没给就不建行。
+      const sceneIn = typeof (parsed as { scene?: unknown }).scene === 'string' && (parsed as { scene: string }).scene.trim()
+        ? (parsed as { scene: string }).scene.trim()
+        : undefined
+      const slotsRaw = (parsed as { slots?: unknown }).slots
+      const slotsIn = slotsRaw !== undefined && slotsRaw !== null && typeof slotsRaw === 'object' && !Array.isArray(slotsRaw)
+        ? (slotsRaw as Record<string, unknown>)
+        : undefined
+      const slotText = (k: string): string | undefined => {
+        const v = slotsIn?.[k]
+        return typeof v === 'string' && v.trim() ? v.trim() : undefined
+      }
+      const slotValues = sceneIn !== undefined || slotsIn !== undefined
+        ? { scene: sceneIn, voice: slotText('voice'), who: slotText('who'), where: slotText('where'), when: slotText('when'), mood: slotText('mood'), prop: slotText('prop'), action: slotText('action') }
+        : undefined
+      // 写侧闸（2026-12-08，评测 o051i）：只回提示、不阻断写入——写记忆的人（模型）
+      // 最容易漏的两件事：一章多场景却只写一条、正文有对话却没标归属（voice）。
+      const writeWarns: string[] = []
+      if (level === 'topic' && (sceneIn === undefined || sceneIn === '')) {
+        writeWarns.push('topic 未给 scene：若本章包含多个场景（如不同地点/时间段），请按场景各写一条，别把整章塞进一条。')
+      }
+      if (/[「」“”]|(?:说|问|答|喊|道)[：:]/.test(content) && slotValues?.voice === undefined) {
+        writeWarns.push('正文像有对话，但没填 slots.voice：请标注这句话是谁说的（叙述者推断就写「叙述者」），否则检索时分不清角色发言与旁白推断。')
+      }
 
       // #126 写入侧：高频词做关键词会让该记忆「任何相关话题都蹭得到」（token 面铺得
       // 开），读侧门槛拦不住（#126 第 6 节：过滤式之后仍留下的无关注入全是这类）——
@@ -607,6 +700,7 @@ function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): 
         db.update(level, merged.id, patch)
         // 写痕迹（v0.23.0）：合并落库也记入 written——压缩重注入第三块回放本会话写过的记忆。
         markWritten(workspace, source_session ?? 'unknown', [merged.id], dir)
+        if (slotValues !== undefined) db.setSlots(merged.id, slotValues)
         // 读回合并后的实际存储结果（关键词等），让模型知道最终落库形态。
         const after = db.findById(merged.id)?.row
         // 合并也算改写了这条的内容/关键词 → 当场重算向量（否则语义路还拿旧文本比）
@@ -618,7 +712,9 @@ function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): 
           merged: true,
           keywords: after?.keywords ?? merged.keywords,
           ...(dfHint ? { dfHint } : {}),
+          ...(aliasAdded > 0 ? { aliases: aliasAdded } : {}),
           ...(after?.project ? { project: after.project } : {}),
+          ...(writeWarns.length > 0 ? { warn: writeWarns } : {}),
         }
       }
 
@@ -635,6 +731,7 @@ function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): 
         // editHistory（建议三）：出生事件（拿不到坐标则整列 null）
         ...(editCtx ? { editHistory_infoFrom: editEventOf(editCtx, 'remember') } : {}),
       })
+      if (slotValues !== undefined) db.setSlots(row.id, slotValues)
       // 写痕迹（v0.23.0）：新建落库记入 written——压缩重注入第三块回放本会话写过的记忆。
       markWritten(workspace, source_session ?? 'unknown', [row.id], dir)
       // 写后即编码：新建的这条当场进向量表，不必等下一次检索补（见 persistVector 注释）
@@ -647,6 +744,8 @@ function rememberTool(dir: string, privacy: boolean, reco: RecallOptions = {}): 
         keywords: row.keywords,
         ...(dfHint ? { dfHint } : {}),
         ...(row.project ? { project: row.project } : {}),
+        ...(aliasAdded > 0 ? { aliases: aliasAdded } : {}),
+        ...(writeWarns.length > 0 ? { warn: writeWarns } : {}),
       }
     },
     presentCall(args: unknown): { card: 'generic'; title: string; kind: 'write' } {
@@ -716,6 +815,7 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
                 keywords: { type: 'array', items: { type: 'string' }, description: T('memory_search.out.hits.keywords') },
                 project: { type: 'string', description: T('memory_search.out.hits.project') },
                 score: { type: 'number' },
+                scene: { type: 'string', description: '场景名（有槽位时才有值）' },
                 updated_at: { type: 'number', description: T('memory_search.out.hits.updated_at') },
                 explain: {
                   type: 'object',
@@ -741,7 +841,7 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
         },
       },
       render: (_args, value) => {
-        const v = value as { note?: string; hits?: Array<{ id?: string; level?: string; content?: string; keywords?: unknown; project?: string | null; updated_at?: number | null; score?: number; explain?: { bm25?: number; importance?: number; recencyWeight?: number; status?: string } }> }
+        const v = value as { note?: string; hits?: Array<{ id?: string; level?: string; content?: string; keywords?: unknown; project?: string | null; updated_at?: number | null; score?: number; scene?: string; explain?: { bm25?: number; importance?: number; recencyWeight?: number; status?: string } }> }
         const lines = [String(v.note ?? '')]
         for (const h of v.hits ?? []) {
           // 检索元数据视图：归属 + id + 相对时间 + 关键词（无关键词回退原文开头）；原文内容不显示。
@@ -750,7 +850,9 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
           // 归属显示：'全局'=真全局；null=未标记（可能是数据 bug）；多值 join '/'（如 dsh/femo）。
           const proj = `${projectLabel(h.project)} : ${String(h.level ?? '')}`
           const rel = relativeTime(h.updated_at ?? null)
-          lines.push(`[${proj}] [${String(h.id ?? '')}] [${rel}] 关于：${about}`)
+          const sc = ` score=${String(Math.round((typeof h.score === 'number' && Number.isFinite(h.score) ? h.score : 0) * 100) / 100)}`
+          const sceneTag = typeof (h as { scene?: string }).scene === 'string' && (h as { scene: string }).scene ? ` [场景:${(h as { scene: string }).scene}]` : ''
+          lines.push(`[${proj}] [${String(h.id ?? '')}] [${rel}]${sc}${sceneTag} 关于：${about}`)
           // explain=true（#51/#79）：分项得分追加一行。宿主把 render 产物作为工具结果
           // content 喂给模型（dsh-tools createSuccessResult）——只进结构化字段不渲染
           // 等于对模型不可见（#79 的报告即因此误判功能缺失）。
@@ -812,12 +914,19 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
       // 查询参数过滤（project/status/days）；不再预排除已见/本 session 建立的记忆。
       const filtered = filterSearchable(rows, { project, status, days })
       const byId = new Map(filtered.map((r) => [r.id, r]))
+      // 场景/槽位参与词面匹配（不进正文：正文是给人读的原文，槽位是给检索用的字段）。
+      const slotMap = db.allSlots()
+      const slotWords = (id: string): string[] => {
+        const s = slotMap.get(id)
+        if (s === undefined) return []
+        return [s.scene, s.voice, s.who, s.where, s.when, s.mood, s.prop, s.action].filter((x): x is string => typeof x === 'string' && x.length > 0)
+      }
       const docs = filtered.map((r) => ({
         id: r.id,
         level: r.level,
         title: r.title,
         content: r.content,
-        keywords: r.keywords,
+        keywords: r.keywords.concat(slotWords(r.id)),
         importance: r.importance,
         created_at: r.created_at,
         updated_at: r.updated_at,
@@ -827,7 +936,8 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
       // 全量排名（分高到低）后分段选取（用户拍板 2026-08-19）：
       //   前 5 条无脑取（不排除任何记忆，含已见/本 session 建立的）；
       //   第 6 名起逐个往下，绕开已见（injected+searched）的记忆补足，保证新信息。
-      let ranked: RankedHit[] = search(query, docs, { k: docs.length, explain, hybrid: hybrid(), rrfK: rrfKOf() })
+      const aliasExpanded = expandQueryByAliases(query, db.allAliases())
+      let ranked: RankedHit[] = search(aliasExpanded, docs, { k: docs.length, explain, hybrid: hybrid(), rrfK: rrfKOf() })
       // 语义召回（第三路）：把查询与候选记忆都编码成向量、余弦排名后与词法名次做
       // RRF 融合——解决「意思一样、用词完全不同」。任何环节失败都退化为纯词法，
       // 绝不让检索本身失败（模型未下载/子进程崩了也要能搜）。
@@ -933,7 +1043,8 @@ function searchTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
             content: contentMax > 0 ? h.content.slice(0, contentMax) : h.content,
             keywords: row?.keywords ?? [],
             project: row?.project ?? '',
-            score: Math.round(h.score * 100) / 100,
+            score: Math.round((typeof h.score === 'number' && Number.isFinite(h.score) ? h.score : 0) * 100) / 100,
+            scene: slotMap.get(h.id)?.scene ?? '',
             updated_at: h.updated_at ?? 0,
             // 可解释检索（#51）：explain=true 时附分项得分。状态过滤是检索前的二值
             // 过滤、不进打分——这里补 status 字段让分解完整。
@@ -1176,6 +1287,21 @@ function readTool(dir: string): ToolDefinition {
           project: { type: 'string' },
           goal: { type: 'string' },
           corrected: { type: 'boolean' },
+          scene: { type: 'string', description: '场景名（无槽位时为空串）' },
+          slots: {
+            type: 'object',
+            description: '六槽位；未记录的槽位不出现',
+            properties: {
+              scene: { type: 'string' },
+              voice: { type: 'string' },
+              who: { type: 'string' },
+              where: { type: 'string' },
+              when: { type: 'string' },
+              mood: { type: 'string' },
+              prop: { type: 'string' },
+              action: { type: 'string' },
+            },
+          },
           created_at: { type: 'number' },
           updated_at: { type: 'number' },
           editHistory_infoFrom: { type: 'string' },
@@ -1190,10 +1316,17 @@ function readTool(dir: string): ToolDefinition {
           // 全部候选完整 id，模型改用完整 id 重读（不必再跑 search）。
           return [{ type: 'text' as const, text: `短 id 命中 ${v.ambiguous.length} 条记忆（前缀碰撞），本回执不含猜测内容——请改用以下完整 id 重读：${v.ambiguous.map((a) => `[${String(a.level ?? '')}:${String(a.id ?? '')}]`).join('、')}` }]
         }
-        const parts = [`[${String(v.level ?? '')}] ${String(v.title ?? '')}（${String(v.status ?? '')}）`]
+        const parts = [`[${String(v.level ?? '')}:${String((v as { id?: unknown }).id ?? '')}] ${String(v.title ?? '')}（${String(v.status ?? '')}）`]
         if (v.project) parts.push(`项目：${String(v.project)}`)
         if (v.goal) parts.push(`目标：${String(v.goal)}`)
         if (typeof v.editHistory_infoFrom === 'string' && v.editHistory_infoFrom.length > 0) parts.push(`editHistory: ${v.editHistory_infoFrom}`)
+        const sl = (v as { slots?: Record<string, string | undefined> }).slots
+        if (sl !== undefined) {
+          const order: Array<[string, string]> = [['voice', '谁说'], ['who', '谁'], ['where', '哪里'], ['when', '何时'], ['mood', '情绪'], ['prop', '道具'], ['action', '做啥']]
+          const body = order.filter(([k]) => typeof sl[k] === 'string' && sl[k] !== '').map(([k, label]) => `${label}=${String(sl[k])}`)
+          if (typeof (v as { scene?: string }).scene === 'string' && (v as { scene: string }).scene !== '') parts.push(`场景：${String((v as { scene: string }).scene)}`)
+          if (body.length > 0) parts.push(`槽位：${body.join('；')}`)
+        }
         parts.push(String(v.content ?? ''))
         parts.push(hint)
         return [{ type: 'text' as const, text: parts.join('\n') }]
@@ -1233,6 +1366,9 @@ function readTool(dir: string): ToolDefinition {
         project: row.project ?? '',
         goal: row.goal ?? '',
         corrected: row.corrected === 1,
+        scene: db.slotsOf(row.id)?.scene ?? '',
+        // 槽位只回有值的键：undefined 会被宿主判成「not lossless JSON」整条结果作废
+        slots: Object.fromEntries(Object.entries(db.slotsOf(row.id) ?? {}).filter(([, v]) => typeof v === 'string' && v.length > 0)),
         created_at: row.created_at,
         updated_at: row.updated_at,
         ...(row.editHistory_infoFrom ? { editHistory_infoFrom: row.editHistory_infoFrom } : {}),
@@ -1241,6 +1377,141 @@ function readTool(dir: string): ToolDefinition {
     presentCall(args: unknown): { card: 'generic'; title: string; kind: 'read' } {
       const parsed = args as { id?: unknown }
       return { card: 'generic', title: `memory_read: ${String(parsed.id ?? '').slice(0, 16)}`, kind: 'read' }
+    },
+  }
+}
+
+/** 待审队列总开关：默认开；`MEOW_PENDING_GATE=0` 可临时关掉（回归/排障用）。 */
+function dreamPendingGate(): boolean {
+  return process.env.MEOW_PENDING_GATE !== '0'
+}
+
+/** 整理轮的待审队列：dream 攒下的破坏性改动（归档/完结/合并）在这里排队，等用户批准。 */
+function pendingTool(dir: string): ToolDefinition {
+  const titleOf = (payload: string | null): string => {
+    try {
+      const p = JSON.parse(payload ?? '{}') as { title?: unknown }
+      return typeof p.title === 'string' ? p.title : ''
+    } catch {
+      return ''
+    }
+  }
+  return {
+    name: 'memory_pending',
+    description: '查看整理轮（dream）攒下的待审改动，或批准/驳回它们。dream 不再直接归档或合并记忆：破坏性动作先进队列，approve 才落库，reject 只清队列、库不变。不带 action = 查看。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'approve', 'reject'], description: 'list=查看（默认）；approve=批准并落库；reject=驳回、丢弃该项' },
+        ids: { type: 'array', items: { type: 'integer' }, description: '要批准/驳回的队列项 id（来自 list）' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'items'],
+        properties: {
+          ok: { type: 'boolean' },
+          applied: { type: 'integer' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: true,
+              properties: {
+                id: { type: 'integer' },
+                kind: { type: 'string' },
+                level: { type: 'string' },
+                target_id: { type: 'string' },
+                title: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+      render: (_args, value) => {
+        const v = value as { ok?: boolean; applied?: unknown; items?: Array<{ id: number; kind: string; level?: unknown; target_id: string; title?: string }> }
+        if (typeof v.applied === 'number') return [{ type: 'text' as const, text: `已处理 ${v.applied} 项。` }]
+        const items = v.items ?? []
+        if (items.length === 0) return [{ type: 'text' as const, text: '待审队列是空的。' }]
+        const lines = items.map((it) => `#${it.id} ${it.kind === 'merge' ? '合并' : it.kind === 'create' ? '新建规则' : '状态改'} ${String(it.level ?? '')} ${it.target_id}${it.title ? ` 「${it.title}」` : ''}${((it as { seen_count?: number }).seen_count ?? 0) >= 3 ? `（反复提案 ×${(it as { seen_count?: number }).seen_count}）` : ''}`)
+        return [{ type: 'text' as const, text: `待审 ${items.length} 项：\n${lines.join('\n')}\n批准：memory_pending approve ids=[…]；驳回：reject ids=[…]（只清队列，库不变）。` }]
+      },
+    },
+    async execute(args: unknown, exec: ToolRunContext) {
+      const parsed = args as { action?: unknown; ids?: unknown }
+      const action = typeof parsed.action === 'string' ? parsed.action : 'list'
+      const ids = Array.isArray(parsed.ids) ? parsed.ids.map((n) => Number(n)).filter((n) => Number.isFinite(n)) : []
+      const workspace = workspaceOf(exec)
+      if (!workspace) throw new Error('memory_pending: 无法确定工作区（会话无 cwd）')
+      const db = getDb(workspace, dir)
+      if (action === 'list') {
+        const expired = db.expirePending()
+        const items = db.listPending('pending').map((r) => ({ id: r.id, kind: r.kind, level: r.level ?? '', target_id: r.target_id, title: titleOf(r.payload), seen_count: r.seen_count }))
+        return { ok: true, items, expired }
+      }
+      refuseOrThrow('write', exec)
+      let applied = 0
+      for (const id of ids) {
+        const row = db.listPending(null).find((r) => r.id === id)
+        if (!row) continue
+        if (action === 'reject') {
+          if (db.setPendingStatus(id, 'rejected')) applied += 1
+          continue
+        }
+        let payload: { patch?: Record<string, unknown>; into?: unknown } = {}
+        try {
+          payload = JSON.parse(row.payload ?? '{}') as typeof payload
+        } catch {
+          payload = {}
+        }
+        if (row.kind === 'update' && row.level !== null && payload.patch !== undefined) {
+          if (db.update(row.level as never, row.target_id, payload.patch as never)) {
+            db.setPendingStatus(id, 'approved')
+            applied += 1
+          }
+        } else if (row.kind === 'create') {
+          // 规则候选（2026-12-08 方案③）：dream 提出的 rules 候选只有批准后才落库，
+          // 避免未经用户拍板就改变全局行为准则。
+          const spec = (payload as { create?: Record<string, unknown> }).create
+          const text = typeof spec?.content === 'string' ? spec.content.trim() : ''
+          if (text !== '') {
+            const project = typeof spec?.project === 'string' && spec.project !== '' ? spec.project : '全局'
+            const levelRaw = typeof spec?.level === 'string' ? spec.level : 'rules'
+            const level = levelRaw === 'rules' ? 'rules' : 'rules'
+            db.insert({
+              level,
+              content: text,
+              importance: Number.isInteger(spec?.importance) ? Number(spec?.importance) : 3,
+              keywords: normalizeKeywords(spec?.keywords),
+              project,
+              title: typeof spec?.title === 'string' && spec.title !== '' ? spec.title : null,
+              source_session: typeof spec?.source_session === 'string' ? spec.source_session : null,
+              editHistory_infoFrom: `dream-create-${new Date().toISOString().slice(0, 10)}`,
+            } as never)
+            db.setPendingStatus(id, 'approved')
+            applied += 1
+          }
+        } else if (row.kind === 'merge') {
+          const src = db.findById(row.target_id)
+          const dst = db.findById(String(payload.into ?? ''))
+          if (src !== undefined && dst !== undefined && src.row.status === 'active' && dst.row.status === 'active') {
+            const keywords = [...new Set([...(dst.row.keywords ?? []), ...(src.row.keywords ?? [])])].slice(0, 12)
+            const survivorOk = db.update(dst.level, dst.row.id, { importance: Math.max(dst.row.importance, src.row.importance), keywords })
+            const sourceOk = db.update(src.level, src.row.id, { status: 'archived' })
+            if (survivorOk && sourceOk) {
+              db.setPendingStatus(id, 'approved')
+              applied += 1
+            }
+          } else {
+            // 撤回/已被别处处理（任一端已非 active）：不写死条目、不归档源条，队列标 rejected 免得反复出现。
+            db.setPendingStatus(id, 'rejected')
+          }
+        }
+      }
+      return { ok: true, items: [], applied }
     },
   }
 }
@@ -1281,10 +1552,14 @@ function updateTool(dir: string, privacy: boolean, reco: RecallOptions = {}): To
           ok: { type: 'boolean' },
           id: { type: 'string' },
           level: { type: 'string' },
+          queued: { type: 'integer' },
         },
       },
       render: (_args, value) => {
-        const v = value as { ok?: boolean; level?: unknown; id?: unknown }
+        const v = value as { ok?: boolean; level?: unknown; id?: unknown; queued?: unknown }
+        if (typeof v.queued === 'number') {
+          return [{ type: 'text' as const, text: `⏳ 已入待审队列 #${v.queued}（${String(v.level ?? '')} ${String(v.id ?? '')}）：整理轮不直接改库，等用户用 memory_pending approve 才生效。` }]
+        }
         return [{ type: 'text' as const, text: v.ok ? `✅ 已更新（${String(v.level ?? '')} ${String(v.id ?? '')}）。` : '更新失败：未找到该记忆。' }]
       },
     },
@@ -1384,6 +1659,19 @@ function updateTool(dir: string, privacy: boolean, reco: RecallOptions = {}): To
       if (editCtx && Object.keys(patch).length > 0) {
         const action = patch.status === 'archived' ? 'archive' : patch.status === 'stale' ? 'stale' : 'update'
         patch.editHistory = appendEditEvent(found.row.editHistory_infoFrom, editEventOf(editCtx, action))
+      }
+      // 待审队列：整理轮不直接吞记忆。dream 一轮能扫几十上百条，归档/完结一旦落库就
+      // 从检索与注入里消失（dream 只取 active，永不自动复活），用户事后无从察觉。
+      // 所以 dream 场景下的这类动作先入队，等 memory_pending approve 再执行。
+      if (editCtx?.scenario === 'dream' && dreamPendingGate() && (patch.status === 'archived' || patch.status === 'stale')) {
+        const queued = db.insertPending({
+          kind: 'update',
+          level: found.level,
+          targetId: found.row.id,
+          payload: { patch, title: found.row.title, preview: found.row.content.slice(0, 120) },
+          sessionId,
+        })
+        return { ok: true, id: found.row.id, level: found.level, queued }
       }
       // 记忆时间戳 = 最后更新时间：db.update 内部自动刷新 updated_at（任何 update 都刷新）。
       // patch 为空（如只想传 keywords:[] 表达"不更新"）→ 视为调用成功、无字段变化。
@@ -1799,11 +2087,15 @@ function mergeTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
           merged: { type: 'string' },
           level: { type: 'string' },
           merged_count: { type: 'integer' },
+          queued: { type: 'integer' },
         },
       },
       render: (_args, value) => {
-        const v = value as { ok?: boolean; survivor?: string; merged?: string; level?: string }
+        const v = value as { ok?: boolean; survivor?: string; merged?: string; level?: string; queued?: unknown }
         if (v.ok !== true) return [{ type: 'text' as const, text: '合并失败：两条记忆没找到。' }]
+        if (typeof v.queued === 'number') {
+          return [{ type: 'text' as const, text: `⏳ 已入待审队列 #${v.queued}：${String(v.merged ?? '')} → ${String(v.survivor ?? '')}，等用户 approve 才真正合并。` }]
+        }
         return [{ type: 'text' as const, text: `已合并：${String(v.level ?? '')} ${String(v.merged ?? '')} → 并进 ${String(v.survivor ?? '')}（被并的那条转为 archived，successor 指向幸存者）。` }]
       },
     },
@@ -1853,6 +2145,24 @@ function mergeTool(dir: string, reco: RecallOptions = {}): ToolDefinition {
         }
       }
       const editCtx = editContextOf(exec, workspace, dir)
+      // 待审队列：dream 的合并 = 一条转 archived + 一条被改写，同样是不可逆的静默变更，先入队。
+      if (editCtx?.scenario === 'dream' && dreamPendingGate()) {
+        const queued = db.insertPending({
+          kind: 'merge',
+          level: source.row.level,
+          targetId: source.row.id,
+          payload: {
+            id: source.row.id,
+            into: survivor.row.id,
+            sourceLevel: source.level,
+            survivorLevel: survivor.level,
+            title: source.row.title,
+            preview: source.row.content.slice(0, 120),
+          },
+          sessionId: sessionIdOf(exec),
+        })
+        return { ok: true, survivor: survivor.row.id, merged: source.row.id, level: source.level, merged_count: 0, queued }
+      }
       // 幸存者：关键词并集、importance 取大；正文不动。
       const mergedKeywords = [...new Set([...(survivor.row.keywords ?? []), ...(source.row.keywords ?? [])].map((k) => k.trim()).filter((k) => k.length > 0))].slice(0, 12)
       const survivorPatch: MemoryPatch = {
@@ -2041,6 +2351,70 @@ export interface RecallOptions {
   dedupRerankScore?: () => number
 }
 
+/** 规则候选（2026-12-08 方案③「lesson → 可执行规则」）：dream 整理时把反复出现的
+ *  教训抽象成一条可执行规则，提交到待审队列；用户 memory_pending approve 后才落库
+ *  rules 层。写入侧永不直接改 rules，避免无人值守的整理轮悄悄改变全局行为准则。 */
+function proposeRuleTool(dir: string): ToolDefinition {
+  return {
+    name: 'memory_propose_rule',
+    description:
+      '把你从多条 lesson 里提炼出的「以后都该这样做」的可执行规则放进待审队列，用户批准后才写入 rules 层。'
+      + '只在整理轮（dream）里用；一次最多提 1~2 条，不要照抄某条 lesson 原文——必须抽象成可执行的做法。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['content'],
+      properties: {
+        content: { type: 'string', description: '规则正文（一句话，祈使句，可执行：做什么/不做什么/先做什么）' },
+        keywords: {
+          anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }],
+          description: '检索关键词 8-13 个（省略则自动提取）',
+        },
+        importance: { type: 'integer', description: '重要性 1-4（行为红线用 4）' },
+        project: { type: 'string', description: '适用项目；全局适用填「全局」（默认）' },
+        title: { type: 'string', description: '短标题（可选）' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'queued'],
+        properties: { ok: { type: 'boolean' }, queued: { type: 'integer' } },
+      },
+      render: (_args, value) => {
+        const v = value as { queued?: unknown }
+        return [{ type: 'text' as const, text: `已提交规则候选 #${String(v.queued ?? 0)}，等用户拍板。` }]
+      },
+    },
+    async execute(args: unknown, exec: ToolRunContext) {
+      refuseOrThrow('write', exec)
+      const workspace = workspaceOf(exec)
+      if (!workspace) throw new Error('memory_propose_rule: 无法确定工作区（会话无 cwd）')
+      const db = getDb(workspace, dir)
+      const parsed = args as { content?: unknown; keywords?: unknown; importance?: unknown; project?: unknown; title?: unknown }
+      const content = typeof parsed.content === 'string' ? parsed.content.trim() : ''
+      if (content.length < 4) throw new Error('memory_propose_rule: content 太短，至少写清一条可执行规则')
+      const project = typeof parsed.project === 'string' && parsed.project.trim() !== '' ? parsed.project.trim() : '全局'
+      const importance = Number.isInteger(parsed.importance) ? Math.max(1, Math.min(4, Number(parsed.importance))) : 3
+      const keywords = normalizeKeywords(parsed.keywords)
+      const title = typeof parsed.title === 'string' && parsed.title.trim() !== '' ? parsed.title.trim() : null
+      const targetId = `rule:${createHash('sha1').update(content).digest('hex').slice(0, 16)}`
+      const queued = db.insertPending({
+        kind: 'create',
+        level: 'rules',
+        targetId,
+        payload: {
+          create: { level: 'rules', content, keywords, importance, project, title, source_session: sessionIdOf(exec) },
+          preview: content.slice(0, 120),
+        },
+        sessionId: sessionIdOf(exec),
+      })
+      return { ok: true, queued }
+    },
+  }
+}
+
 export function registerMemoryTools(
   register: (t: ToolDefinition) => void,
   dir = '.dsh-meow',
@@ -2082,5 +2456,7 @@ export function registerMemoryTools(
     semanticIndex: opts.semanticIndex,
   }))
   register(projectTool(dir))
+  register(proposeRuleTool(dir))
+  register(pendingTool(dir))
   register(homeTool())
 }

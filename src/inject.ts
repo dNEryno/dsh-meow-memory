@@ -12,8 +12,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Doc } from './bm25.js'
-import { keywordHitScore, search, tokenize } from './bm25.js'
+import { keywordHitScore, matchedHitTokens, search, tokenize } from './bm25.js'
 import { fuseRankings, type SemanticRank } from './semantic.js'
+import { selectDiverse, supersedeDedupe, taintPrefix, instructionalSignal } from './guard.js'
 import { isGlobalProject, isGlobalScope, memoryDbPath, projectCovers, projectLabel, projectList, relativeTime, PROJECT_SUBCATEGORIES, type MemoryDb, type MemoryRow, type ProjectSubcategory } from './db.js'
 import { fillTemplate, keyedValue } from './prompt-loader.js'
 
@@ -47,9 +48,36 @@ export interface InjectOptions {
   rrfK?: number
   /** 语义路绝对门槛（相对门槛在 fuseRankings 内按最高分再收一次）。 */
   semanticMinScore?: number
+  /** 注入配额（2026-12-08 方案④）：开启后先多取候选，再按 project 限额挑选，
+   *  防止一个话题霸屏。离线回放不开，数字口径不变。 */
+  diversity?: boolean
 }
 
 const DEFAULT_OPTS: InjectOptions = { hitTopK: 2, titleMax: 40, profileMax: 0, hitMaxChars: 1200 }
+
+// ── 注入相关性闸门（2026-12-08 用户拍板「按这个方案改」，方案 ①②③）───────────
+// 背景：词法路「分够就进」，语义路只补位排序、不淘汰词法命中，最终 hitTopK 直接注入，
+// 没有任何总闸 → 抽样 18 条注入里有 2 条与本轮无关。
+//
+// ① 覆盖率闸：词法覆盖率 < 0.2（只在长条目上蹭到一两成 token）、没有 ≥3 字符 token
+//    （ASCII 标识符：端口/型号/dsh 这类）、且语义也没到 0.45 → 丢弃。阈值不用 0.5：回放
+//    107 条历史消息，0.5 会砍掉 75% 注入（159/212），其中含「github.com TLS 不可用」这类
+//    正确答案。语义 0.45 以上不适用本闸（那是语义路给的「正题」证据：如「你能做脚本改吗」
+//    命中 .cmd 一键脚本经验，sem 0.492、覆盖率只有 0.167）。
+// ② 泛词闸：命中 token 全是泛词（配置/恢复/查询/完整…）→ 这些词只加权、不算触发，
+//    必须另有项目名/专有名词支撑，或语义分 ≥GATE_SEMANTIC_MIN（0.5），才允许注入。
+// ③ 弱语义闸（2026-12-08 实测未启用，见下）：语义 0.45~0.5 且词法覆盖率 <0.6 判无关。
+//    回放实测只多砍 9 条（54 vs 45），但砍掉的都是语义路唯一命中的正题：
+//    「你能做脚本改吗？」→ Windows .cmd 一键脚本经验（sem 0.492）、
+//    「看下 10 的完整配置」→ 配置改动前先整份备份（sem 0.451），
+//    属于「为了少一条噪声丢一条干活能力」，违背用户「我要的是干活能力」。故只保留 ①②。
+//    语义分 0（未进语义名次）绝不判弱：GitHub TLS 那条就是这样被误杀的。
+const GATE_SEMANTIC_MIN = 0.5
+const GATE_COVERAGE_MIN = 0.2
+const GENERIC_HIT_TOKENS = new Set<string>([
+  '配置', '恢复', '查询', '完整', '检查', '备份', '更新', '安装', '文件', '数据',
+  '功能', '设置', '参数', '服务', '问题', '日志', '时间',
+])
 
 /** 琐碎消息判定（命中链路跳过用）：「好的」「继续」「嗯」这类确认/寒暄、斜杠命令、
  *  纯标点或单字输入——它们不携带任何检索意图，跑一遍全库打分只会白烧 CPU，
@@ -354,6 +382,81 @@ function shortTitle(row: MemoryRow, max: number): string {
 /* v8 ignore next -- 保留工具函数（历史/调试用），当前导引不再截断标题 */
 void shortTitle
 
+/** 画像层（soul/user）索引化阈值（2026-12-07 用户拍板「折中」）：
+ *  > 该长度的条目不再整段注入，只注入「含数字/禁令关键词的那一句」+ 行尾 [id8]，
+ *  正文用 memory_read 取。实测画像层 10565 字 → 4523 字（省 57%），
+ *  关键条件保留 65/67；准则层（rules）不索引，永远全文。 */
+const PROFILE_INDEX_LIMIT = 64
+
+/** 条目里最该被看见的一句：按「数字/禁令词」命中数挑，同分取靠前的。 */
+function keySentence(content: string): string {
+  const re = /不要|必须|禁止|除非|仅|只有|不得|一律|绝不|不许|先问|原话|偏好|\d{2,}/g
+  const sents = content.split(/(?<=[。；！\n])/).map((s) => s.trim()).filter(Boolean)
+  if (sents.length === 0) return content.slice(0, PROFILE_INDEX_LIMIT)
+  let best = sents[0]
+  let bestScore = -1
+  for (const s of sents) {
+    const score = (s.match(re) ?? []).length
+    if (score > bestScore) {
+      bestScore = score
+      best = s
+    }
+  }
+  const flat = best.replace(/\s+/g, ' ')
+  if (flat.length <= PROFILE_INDEX_LIMIT) return flat
+  // 超长单句：优先断在 64 字内最后一个逗号/顿号/分号处，避免把条件从句拦腰截断。
+  const cut = flat.slice(0, PROFILE_INDEX_LIMIT)
+  const lastPause = Math.max(cut.lastIndexOf('，'), cut.lastIndexOf('、'), cut.lastIndexOf('；'), cut.lastIndexOf(';'))
+  const cutAt = lastPause >= 24 ? lastPause + 1 : PROFILE_INDEX_LIMIT
+  // 64 字内若把「不要/必须/禁止…」这类禁令词切在外面，最多再放 45 字把它捞回来（上限 110 字）。
+  const banned = /不要|必须|禁止|除非|不得|一律|绝不|不许|先问/g
+  for (const mt of flat.matchAll(banned)) {
+    const end = (mt.index ?? 0) + mt[0].length
+    if (end > cutAt && end <= 110) return flat.slice(0, end) + '…'
+    if (end > 110) break
+  }
+  return flat.slice(0, cutAt)
+}
+
+/** 项目待办摘要（2026-12-08 用户拍板 ①）：project 层的 todo 与「高优近期 ops」压成一句进
+ *  首轮块。其余子类（overview/decisions/quotes/structure）仍只在 memory_project /
+ *  memory_search 显式取用时出现——265 条长文本全进首轮块会挤掉画像层。 */
+const PROJECT_DIGEST_TODO_MAX = 12
+const PROJECT_DIGEST_OPS_MAX = 6
+const PROJECT_DIGEST_OPS_WINDOW_MS = 14 * 24 * 60 * 60 * 1000
+
+/** project 条目里该进命中候选池的子类：todo 全部 + importance≥3 且 14 天内更新过的 ops。
+ *  事故现场（2026-12-07 edge-backup）：「恢复缺 -ProfileRoot、演练没做」写在 project/todo，
+ *  每消息命中够不着，用户追问时只能干瞪眼。 */
+export function isHitVisibleProject(row: MemoryRow): boolean {
+  if (row.subcategory === 'todo') return true
+  return row.subcategory === 'ops' && row.importance >= 3 && Date.now() - row.updated_at <= PROJECT_DIGEST_OPS_WINDOW_MS
+}
+
+/** 首轮块「项目待办」段的行：todo 取前 12、ops 取前 6，各自按 importance→updated_at 降序。 */
+export function projectDigestRows(db: MemoryDb): MemoryRow[] {
+  const rows = db.list('project', { status: 'active' }).filter((r) => isHitVisibleProject(r))
+  const byRank = (a: MemoryRow, b: MemoryRow): number => b.importance - a.importance || b.updated_at - a.updated_at
+  return [
+    ...rows.filter((r) => r.subcategory === 'todo').sort(byRank).slice(0, PROJECT_DIGEST_TODO_MAX),
+    ...rows.filter((r) => r.subcategory === 'ops').sort(byRank).slice(0, PROJECT_DIGEST_OPS_MAX),
+  ]
+}
+
+/** 画像层索引化例外（2026-12-08 用户拍板 ②）：列举型 / 禁令在尾部的条目整段注入。
+ *  实测（60 条被压的画像里）：0mwy4rk7「DNS 十七条要求」只剩①、0mwy83te 切掉「宁可占空间
+ *  也要保留完整日志」、0mwzo8ww 切掉「改了但界面没反映等于没做」——操作性内容全丢。
+ *  两个信号即可判定：①正文带 ①-⑳ 或 markdown 列表行；②正文含禁令词而关键句没带上它。 */
+const PROFILE_BAN_WORDS = /不要|必须|禁止|一律|绝不|不得|不许|先问|只能|必须/
+export function shouldIndexProfile(content: string): boolean {
+  if (content.length <= PROFILE_INDEX_LIMIT) return false
+  if (/[①-⑳]/.test(content)) return false
+  if (/(^|\n)\s*[-*]\s+\S/.test(content)) return false
+  const sentence = keySentence(content)
+  if (PROFILE_BAN_WORDS.test(content) && !PROFILE_BAN_WORDS.test(sentence)) return false
+  return true
+}
+
 /**
  * 构造长期记忆快照正文（buildInjection / buildReinjection 共用）：
  *   顶格「===== 长期记忆 =====」→ 【关于你】(soul) / 【关于user】/ 【设计原则】/ 【记忆导引】(两行)。
@@ -390,18 +493,26 @@ function buildInjectionBody(
   const lines: string[] = [lbl('inject.title'), '']
   const injected: string[] = []
 
-  const pushEntries = (label: string, rows: MemoryRow[]) => {
+  /** @param indexMode 画像层索引化：超 PROFILE_INDEX_LIMIT 的条目只给关键句，
+   *  且**不记 injected**——这样命中链路仍可用全文再注入它（否则模型永远只见摘要）。 */
+  let indexedCount = 0
+  const pushEntries = (label: string, rows: MemoryRow[], indexMode = false) => {
     if (rows.length === 0) return
     lines.push(lbl('inject.sectionFormat', { label }))
     for (const r of rows) {
+      if (indexMode && shouldIndexProfile(r.content)) {
+        lines.push(`- ${keySentence(r.content)}  [${r.id.slice(0, 8)}]`)
+        indexedCount++
+        continue
+      }
       lines.push(`- ${r.content}`)
       injected.push(r.id) // 正文已注入 → 记入已见（命中链路不再重复注入）
     }
     lines.push('')
   }
 
-  pushEntries(lbl('inject.aboutYou'), soul)
-  pushEntries(lbl('inject.aboutUser'), user)
+  pushEntries(lbl('inject.aboutYou'), soul, true)
+  pushEntries(lbl('inject.aboutUser'), user, true)
 
   // 设计原则（rules）：注入「全局适用（未标记 null / 空串 / 全局标记「全局」「global」）
   // 且 importance≥2」的——少而精的命令式准则。
@@ -409,6 +520,23 @@ function buildInjectionBody(
   // system-guide.md / dream-atomic.md）教模型写"全局"——按文档写的准则反而永不注入。
   const globalRules = db.list('rules', { status: 'active' }).filter((r) => isGlobalScope(r.project) && r.importance >= 2)
   pushEntries(lbl('inject.rules'), globalRules)
+
+  // 项目待办（2026-12-08 用户拍板 ①）：project 层的 todo 与高优近期 ops 压成一句 + [id8]
+  // 进首轮块。写这句的理由是事故本身：EDGE 恢复缺 -ProfileRoot / 演练没做 躺在
+  // project/todo 里，首轮块没有、每消息命中又够不着，用户追问时我只能干瞪眼。
+  // 不记 injected——命中链路仍可把整条注入出来（这里只是一句索引）。
+  const digest = projectDigestRows(db)
+  if (digest.length > 0) {
+    lines.push(lbl('inject.todoSection'))
+    for (const r of digest) {
+      lines.push(`- [${r.project ?? ''}] ${keySentence(r.content)}  [${r.id.slice(0, 8)}]`)
+    }
+    lines.push('')
+  }
+
+  if (indexedCount > 0) {
+    lines.push(lbl('inject.indexHint'), '')
+  }
 
   // 记忆导引：说明 + 项目列表（正文/标题一律自取，不列）。
   // titleMax 落地（2026-09-10）：schema/设置页一直承诺「导引里项目名的截断长度」，
@@ -685,11 +813,109 @@ export function hitCandidates(
     ...db.list('lesson', { status: 'active' }),
     ...db.list('rules', { status: 'active' }),
     ...db.list('topic', { status: 'active' }),
+    // project 层只放 todo + 高优近期 ops（2026-12-08 用户拍板 ①）：其余子类（overview /
+    // decisions / quotes / structure）不进——265 条长文本全进会让语义路每轮白编码。
+    ...db.list('project', { status: 'active' }).filter(isHitVisibleProject),
   ].filter((r) =>
-    (isGlobalScope(r.project) || (currentProject !== null && projectCovers(r.project, currentProject)))
+    // project 条目不受 project 锚定过滤：todo 恰恰是「跨项目、随时可能被追问」的那类，
+    // 按锚定过滤会让无锚会话（2026-12-07 事故当场就是）永远看不到它们。
+    (r.level === 'project'
+      || isGlobalScope(r.project)
+      || (currentProject !== null && projectCovers(r.project, currentProject)))
     && r.source_session !== sessionId // 本 session 建立的记忆在上下文里，不命中
     && !seenState.injected.includes(r.id), // 已注入先排除再截断（#67）：先 hitTopK 后过滤，
   ) // top-K 被旧命中占满时本轮会颗粒无收，注入数恒低于上限
+  // ② 新旧择一：同层同项目的近重复只留最新（旧版本仍在库里，memory_read 可读）。
+  return supersedeDedupe(rows)
+}
+
+/** 命中详表（含闸门判定）：hitQuery 与离线回放共用。gated=true = 被相关性闸门丢弃。
+ *  离线回放（用历史消息重跑）需要看 coverage / semantic / matched 三个原始判据，
+ *  否则只能看到「少了什么」，无法判断少掉的是不是无关条目。 */
+export interface HitDetail {
+  id: string
+  level: string
+  content: string
+  project: string | null
+  updated_at: number | null
+  score: number
+  coverage?: number
+  semantic?: number
+  matched: string[]
+  gated: boolean
+}
+
+/** 相关性闸门判定（纯函数，便于单测与回放）：返回 true = 丢弃。见文件上部常量注释 ①②③。
+ *  语义分只作「够强就放行」的救援（≥0.5），不单独当丢人依据。
+ *  rules 层不吃覆盖率闸：行为准则误杀代价最大（实测「用户说删除→移动代替删除」被
+ *  「我发现我删除了…」的覆盖率 0.08 砍掉过），准则宁多勿少。 */
+function gateHit(semantic: number | undefined, coverage: number | undefined, matched: string[], level?: string): boolean {
+  if (semantic !== undefined && semantic >= GATE_SEMANTIC_MIN) return false
+  const strong = matched.some((t) => t.length >= 3) // CJK token 恒 2 字，≥3 必是 ASCII 标识符
+  if ((coverage ?? 1) < GATE_COVERAGE_MIN && !strong && (semantic ?? 0) < 0.45 && level !== 'rules') return true // ①
+  return matched.length > 0 && matched.every((t) => GENERIC_HIT_TOKENS.has(t)) // ②
+}
+
+export function hitQueryDetailed(
+  db: MemoryDb,
+  workspace: string,
+  sessionId: string,
+  userText: string,
+  o: InjectOptions,
+  dir: string,
+): HitDetail[] {
+  const hitRows = hitCandidates(db, workspace, sessionId, dir)
+  if (hitRows.length === 0) return []
+  const query = hitSearchQuery(userText, o)
+  const docs = toDocs(hitRows).map((d) => ({
+    ...d,
+    // 匹配面 = 条目关键词（LLM 提取或自动 bigram；无关键词的旧条目回退内容前 100 字）。
+    // project 层例外：它的 keywords 是「短语标签」（实测 edge-backup 待办的
+    // ["Edge 恢复未演练","ProfileRoot 缺口",…]），用户提问的措辞几乎撞不上；
+    // 只拿 keywords 匹配等于这条永远进不了命中——所以 project 行的匹配面带上正文前 300 字。
+    content: d.level === 'project'
+      ? `${d.keywords.join(' ')} ${d.content.replace(/\s+/g, ' ').slice(0, 300)}`.trim()
+      : d.keywords.length > 0 ? d.keywords.join(' ') : d.content.slice(0, 100),
+  }))
+  // 命中专用打分：交集×覆盖率×艾宾浩斯(updated_at)×importance×title 加成（艾宾浩斯开着）。
+  // ④ 配额挑选需要更大的候选池（同 project 超限时能回填其他项目），否则 k=2 时无意义。
+  const rankK = o.diversity === true ? Math.max(o.hitTopK * 4, 12) : o.hitTopK
+  const lexical = keywordHitScore(query, docs, { k: rankK, stopwords: o.hitStopwords, hybrid: o.hybridRecall === true })
+  // 语义路（#semantic）：向量名次由调用方异步备好（semanticRanks）。为空时逐位等同旧行为。
+  const hits = o.semanticRanks !== undefined && o.semanticRanks.length > 0
+    ? fuseRankings(lexical, o.semanticRanks, {
+        rrfK: o.rrfK,
+        k: rankK,
+        minSemantic: o.semanticMinScore,
+        // 命中链路候选池沿用 keywords 匹配面，pool 用原始行以便补进词法零命中的条目。
+        pool: hitRows,
+      })
+    : lexical
+  const byId = new Map(hitRows.map((r) => [r.id, r]))
+  const surfaceOf = new Map(docs.map((d) => [d.id, d.content]))
+  // 展示/注入用原文 content（docs 的 content 只是 keywords 匹配面，不能当正文）。
+  return hits.map((h) => {
+    const semantic = (h.explain as { semantic?: number } | undefined)?.semantic
+    const matched = matchedHitTokens(query, surfaceOf.get(h.id) ?? h.content, o.hitStopwords)
+    const row = byId.get(h.id)
+    return {
+      id: h.id,
+      level: h.level,
+      content: row?.content ?? h.content,
+      project: row?.project ?? null,
+      updated_at: row?.updated_at ?? null,
+      score: h.score,
+      coverage: h.coverage,
+      semantic,
+      matched,
+      gated: gateHit(semantic, h.coverage, matched, h.level),
+    }
+  })
+  if (o.diversity !== true) return rows
+  // ②/④：先按排名取未闸门条目，同 project 最多 2 条，再按原排名输出被选中的那些。
+  const selected = selectDiverse(rows.filter((r) => !r.gated), o.hitTopK, 2)
+  const keep = new Set(selected.map((r) => r.id))
+  return rows.filter((r) => keep.has(r.id))
 }
 
 function hitQuery(
@@ -700,34 +926,9 @@ function hitQuery(
   o: InjectOptions,
   dir: string,
 ): Array<{ id: string; level: string; content: string; updated_at: number | null }> {
-  const hitRows = hitCandidates(db, workspace, sessionId, dir)
-  if (hitRows.length === 0) return []
-  const query = hitSearchQuery(userText, o)
-  const docs = toDocs(hitRows).map((d) => ({
-    ...d,
-    // 匹配面 = 条目关键词（LLM 提取或自动 bigram；无关键词的旧条目回退内容前 100 字）。
-    content: d.keywords.length > 0 ? d.keywords.join(' ') : d.content.slice(0, 100),
-  }))
-  // 命中专用打分：交集×覆盖率×艾宾浩斯(updated_at)×importance×title 加成（艾宾浩斯开着）。
-  const lexical = keywordHitScore(query, docs, { k: o.hitTopK, stopwords: o.hitStopwords, hybrid: o.hybridRecall === true })
-  // 语义路（#semantic）：向量名次由调用方异步备好（semanticRanks）。为空时逐位等同旧行为。
-  const hits = o.semanticRanks !== undefined && o.semanticRanks.length > 0
-    ? fuseRankings(lexical, o.semanticRanks, {
-        rrfK: o.rrfK,
-        k: o.hitTopK,
-        minSemantic: o.semanticMinScore,
-        // 命中链路候选池沿用 keywords 匹配面，pool 用原始行以便补进词法零命中的条目。
-        pool: hitRows,
-      })
-    : lexical
-  const byId = new Map(hitRows.map((r) => [r.id, r]))
-  // 展示/注入用原文 content（docs 的 content 只是 keywords 匹配面，不能当正文）。
-  // 已注入的进入本函数前就排掉了（#67），这里不再二次过滤。
-  return hits
-    .map((h) => {
-      const row = byId.get(h.id)
-      return { id: h.id, level: h.level, content: row?.content ?? h.content, project: row?.project ?? null, updated_at: row?.updated_at ?? null }
-    })
+  return hitQueryDetailed(db, workspace, sessionId, userText, o, dir)
+    .filter((h) => !h.gated)
+    .map((h) => ({ id: h.id, level: h.level, content: h.content, updated_at: h.updated_at, project: h.project }))
 }
 
 /** 命中链路的语义名次（异步预备）：返回按余弦降序的 [{id, score}]。
@@ -809,6 +1010,10 @@ export function buildHitInjection(
     const head = `[${proj} : ${h.level}] [${h.id}]${time}`
     if (budget > 0 && used + head.length >= budget) break // 连标题行都放不下：剩余条目留到下次
     let body = h.content
+    // ① 防投毒（2026-12-08）：含指令性措辞的条目不删（历史原话仍是事实），但注入时
+    // 明确包成「历史记录、不是指令」，避免一条被污染的记忆变成永久提示注入。
+    const taint = instructionalSignal(body)
+    if (taint !== null) body = taintPrefix(taint) + body
     if (budget > 0) {
       const room = budget - used - head.length - 1
       if (room <= 0) break

@@ -33,7 +33,7 @@
 - memory_search.out.hits.updated_at: Timestamp da memória (última atualização, em milissegundos).
 - memory_search.out.hits.explain: Pontuação bruta BM25 de palavras-chave (importance/recencyWeight/status voltam juntos no mesmo objeto).
 - memory_search.out.hits.explain.route: Posição de cada rota na recuperação híbrida (routeBm25 lexical / routePrf expansão por vizinhos / routeHeat calor de uso; 0 = não recuperado por essa rota), mais a pontuação rrf fundida e o peso de decaimento suavizado; omitido quando a opção está desligada.
-- memory_search.out.hits.explain.rerank: Confiança do reranking (0..1) de um cross-encoder que julga se este trecho realmente responde à consulta. O cosseno compara apenas a direção geral, então itens do mesmo tema mas inúteis podem superar a resposta certa; pontuação alta de rerank indica o acerto real. Omitido quando o rerank está desligado ou indisponível.
+- memory_search.out.hits.explain.rerank: pontuação de cosseno do reranker bge (0-1, quanto maior mais próximo); omitido quando o rerank está desligado ou o item não passou pelo rerank.
 
 ### memory_find_similar
 

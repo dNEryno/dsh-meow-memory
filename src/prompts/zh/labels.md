@@ -7,6 +7,8 @@
 - inject.aboutYou: 关于你
 - inject.aboutUser: 关于user
 - inject.rules: 设计原则
+- inject.todoSection: 项目待办
+- inject.indexHint: （行尾带 [id] 的是压缩摘要，需要原文时用 memory_read 按该 id 取全文）
 - inject.guide: 记忆导引
 - inject.guideSearchLine: 需要时用 memory_search 检索（必须传 query 检索词，不能空查）、memory_read 读取。
 - inject.guideProjectLine: 当有项目相关任务时，应先用 memory_project 查项目全景（记得带上项目名，不能空参），这样可以对项目有整体理解。

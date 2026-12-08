@@ -33,7 +33,7 @@
 - memory_search.out.hits.updated_at: 记忆时间戳（最后更新时间，毫秒）。
 - memory_search.out.hits.explain: bm25 关键词原始分（importance/recencyWeight/status 随行返回，不单独描述）。
 - memory_search.out.hits.explain.route: 混合召回三路名次（routeBm25 字面 / routePrf 近邻扩展 / routeHeat 使用热度，0=该路未召回）+ rrf 融合分 + decay 平滑衰减权重；开关关闭时不返回。
-- memory_search.out.hits.explain.rerank: 精排置信度（0~1）：交叉编码模型判「这条正文到底有没有回答这个问题」。余弦只看整体方向像不像，容易把话题相近但不回答问题的条目排在前面；rerank 分高的才是真对口。精排关闭或模型不可用时不返回。
+- memory_search.out.hits.explain.rerank: bge 精排余弦分（0-1，越高越像）；精排关闭或该条没进精排时不返回。
 
 ### memory_find_similar
 

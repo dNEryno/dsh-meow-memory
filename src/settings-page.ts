@@ -102,11 +102,6 @@ const FIELDS: GroupSpec[] = [
       { key: 'semanticRecall', label: 'settings.field.semanticRecall.label', type: 'bool', hint: 'settings.field.semanticRecall.hint' },
       { key: 'semanticModel', label: 'settings.field.semanticModel.label', type: 'str', hint: 'settings.field.semanticModel.hint' },
       { key: 'semanticMinScore', label: 'settings.field.semanticMinScore.label', type: 'num', hint: 'settings.field.semanticMinScore.hint' },
-      { key: 'rerankRecall', label: 'settings.field.rerankRecall.label', type: 'bool', hint: 'settings.field.rerankRecall.hint' },
-      { key: 'rerankModel', label: 'settings.field.rerankModel.label', type: 'str', hint: 'settings.field.rerankModel.hint' },
-      { key: 'rerankTopN', label: 'settings.field.rerankTopN.label', type: 'num', hint: 'settings.field.rerankTopN.hint' },
-      { key: 'rerankMinScore', label: 'settings.field.rerankMinScore.label', type: 'num', hint: 'settings.field.rerankMinScore.hint' },
-    { key: 'dedupRerankScore', label: 'settings.field.dedupRerankScore.label', type: 'num', hint: 'settings.field.dedupRerankScore.hint' },
     ],
   },
   {

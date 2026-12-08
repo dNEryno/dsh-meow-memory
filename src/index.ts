@@ -269,16 +269,6 @@ const config = z.object({
   semanticModel: z.string().default('Xenova/bge-small-zh-v1.5'),
   /** 语义路最低余弦分（绝对底线，真正的闸门是相对本轮最高分的比值）。 */
   semanticMinScore: z.number().min(0).max(1).default(0.45),
-  /** 交叉编码精排（默认开）：融合出前 N 条后逐条判「有没有回答问题」，纠正余弦跑偏。 */
-  rerankRecall: z.boolean().default(true),
-  /** 精排模型（须在 dsh-knowledge 的模型缓存里已下载）。 */
-  rerankModel: z.string().default('Xenova/bge-reranker-base'),
-  /** 精排只看前 N 条（再往下本来也进不了结果）。 */
-  rerankTopN: z.number().min(1).max(50).default(8),
-  /** 精排置信门槛：低于它的候选排到置信候选之后（不删除）。 */
-  rerankMinScore: z.number().min(0).max(1).default(0.5),
-  /** 写入侧判重的精排门槛：双向取较小值 ≥ 它即判「库里已有」，改为更新而非新增。 */
-  dedupRerankScore: z.number().min(0).max(1).default(0.6),
   /** 命中注入块的正文字符预算（0=不限）。超预算条目截断并留 memory_read 提示。 */
   hitMaxChars: z.number().min(0).max(20_000).default(1200),
   /** 琐碎消息（「好的」「继续」「/命令」）跳过命中链路。 */
@@ -510,13 +500,6 @@ interface ResolvedConfig {
   semanticRecall: boolean
   semanticModel: string
   semanticMinScore: number
-  /** 交叉编码精排（默认 true）：memory_search 期消费。 */
-  rerankRecall: boolean
-  rerankModel: string
-  rerankTopN: number
-  rerankMinScore: number
-  /** 写入侧判重的精排门槛（默认 0.6）。写入期消费（rememberTool）。 */
-  dedupRerankScore: number
   /** 命中注入字符预算（0=不限）。注入期消费（buildHitInjection）。 */
   hitMaxChars: number
   /** 琐碎消息跳过命中链路（默认开）。注入期消费。 */
@@ -565,19 +548,6 @@ function resolveConfig(config: unknown): ResolvedConfig {
     semanticMinScore: typeof c.semanticMinScore === 'number' && Number.isFinite(c.semanticMinScore) && c.semanticMinScore >= 0 && c.semanticMinScore <= 1
       ? c.semanticMinScore
       : 0.45,
-    rerankRecall: c.rerankRecall !== false,
-    rerankModel: typeof c.rerankModel === 'string' && c.rerankModel.trim()
-      ? c.rerankModel.trim()
-      : 'Xenova/bge-reranker-base',
-    rerankTopN: typeof c.rerankTopN === 'number' && Number.isFinite(c.rerankTopN) && c.rerankTopN >= 1
-      ? Math.min(50, Math.round(c.rerankTopN))
-      : 8,
-    rerankMinScore: typeof c.rerankMinScore === 'number' && Number.isFinite(c.rerankMinScore) && c.rerankMinScore >= 0 && c.rerankMinScore <= 1
-      ? c.rerankMinScore
-      : 0.5,
-    dedupRerankScore: typeof c.dedupRerankScore === 'number' && Number.isFinite(c.dedupRerankScore) && c.dedupRerankScore >= 0 && c.dedupRerankScore <= 1
-      ? c.dedupRerankScore
-      : 0.6,
     hitMaxChars: typeof c.hitMaxChars === 'number' && Number.isFinite(c.hitMaxChars) && c.hitMaxChars >= 0
       ? Math.round(c.hitMaxChars)
       : 1200,
@@ -866,7 +836,7 @@ const SETTINGS_SOURCE_WAIT_MS = 250
 // 注册期消费的字段（projectDir/homeDir/enabled/delegate.modelSpec + setPromptLang 的
 // 启动调用）保持冻结：热改需要 dispose+重入，设置页按「需重载」语义对待（#26 同口径）。
 
-const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'hitMaxChars', 'skipTrivial', 'queryRewrite', 'hybridRecall', 'rrfK', 'semanticRecall', 'semanticModel', 'semanticMinScore', 'rerankRecall', 'rerankModel', 'rerankTopN', 'rerankMinScore', 'dedupRerankScore', 'reinject', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
+const LIVE_CONFIG_KEYS = ['hitTopK', 'hitStopwords', 'titleMax', 'hitMaxChars', 'skipTrivial', 'queryRewrite', 'hybridRecall', 'rrfK', 'semanticRecall', 'semanticModel', 'semanticMinScore', 'reinject', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
 const LIVE_DREAM_KEYS = ['enabled', 'idleMinutes', 'suppressWindows', 'suppressLeadMinutes', 'checkMinutes', 'timeZone', 'rulesReviewDays'] as const
 
 /** 工作区是否在停用名单（归一后精确匹配）。导出供测试直调。 */
@@ -1413,18 +1383,10 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
         return undefined
       }
       const store = createVectorStore(memoryDbPath(workspace, resolved.projectDir))
-      // 精排模型目录：仅当开关开着且目录存在才传，否则索引侧不做精排（不加载第二套模型）。
-      const rerankDir = join(dshHomeDir(), 'cache', 'dsh-knowledge', 'local-models', resolved.rerankModel)
-      const useRerank = resolved.rerankRecall === true && existsSync(rerankDir)
-      if (resolved.rerankRecall === true && !useRerank) {
-        ctx.logger.warn(`meow-memory: 精排模型目录不存在，跳过精排：${rerankDir}`)
-        perf(`rerank: model missing dir=${rerankDir}`)
-      }
       const index = createSemanticIndex(store, {
         modelDir,
         model: resolved.semanticModel,
         cacheDir: modelDir,
-        ...(useRerank ? { rerankModelDir: rerankDir, rerankModel: resolved.rerankModel } : {}),
       })
       semanticStores.set(key, { store, index })
       perf(`semantic: index ready pid=${process.pid} ws=${key} model=${resolved.semanticModel}`)
@@ -1447,10 +1409,6 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     semanticRecall: () => resolved.semanticRecall === true,
     semanticMinScore: () => resolved.semanticMinScore,
     semanticIndex: semanticIndexFor,
-    rerankRecall: () => resolved.rerankRecall === true,
-    rerankTopN: () => resolved.rerankTopN,
-    rerankMinScore: () => resolved.rerankMinScore,
-    dedupRerankScore: () => resolved.dedupRerankScore,
   })
   // 会话列表"已 dream"小月牙信号（用户拍板 2026-08-19）：dream 开始推 dreaming、
   // 完成推 dreamed、有新活动推 active。
@@ -1948,6 +1906,8 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
         }
         const hit = buildHitInjection(db, ws, sid, text, {
           ...hitOpts,
+          diversity: true, // ②/④：新旧择一 + 同 project 最多 2 条（hitTopK>2 时才真正生效）
+
           ...(semanticRanks === undefined ? {} : { semanticRanks: semanticRanks.ranks, rrfK: resolved.rrfK, semanticMinScore: resolved.semanticMinScore }),
         }, resolved.projectDir)
         // ③ 归档回执：整理轮收走的条目必须让用户看见（归档不可逆、检索层直接滤掉）。
@@ -2632,16 +2592,17 @@ function persistWindowIndex(): void {
 export { PLUGIN_SOURCE, REFLECT_MARKER }
 export { parseModelSpec, REFLECT_DELEGATE_MARKER, REFLECT_DONE_DELEGATE_MARKER, DREAM_DELEGATE_MARKER } from './delegate.js'
 export { collectDreamStates, headerOf, type PersistedSessionLike } from './dream-signal.js'
+export { instructionalSignal, taintPrefix, bigramCosine, supersedeDedupe, selectDiverse } from './guard.js'
 export { MemoryDb, memoryDbPath, getDb, closeAllDbs, backupMemoryDb, LEVELS, newId, PROJECT_SUBCATEGORIES, projectList, projectCovers, projectLabel, relativeTime, isGlobalProject, isGlobalScope, globalProjectMarker, GLOBAL_PROJECT_CANON, GLOBAL_PROJECT_CANON_EN } from './db.js'
 export { migrateLegacy } from './migrate.js'
-export { buildHitInjection, buildHitSemanticRanks, hitCandidates, hitSearchQuery, buildInjection, buildReinjection, buildProjectSectionText, readSeen, markSearched, markAccessed, readInjected, markInjected, markProjectQueried, readProjectQueried, markWritten, readWritten, markReinjectPending, clearReinjectPending, isReinjectPending, isTrivialMessage, rewriteShortQuery, readArchiveReceipt, setArchiveReceipt, takeArchiveReceipt, MAX_REINJECT_PROJECTS, MAX_REINJECT_WRITTEN, sessionsFile, getCurrentProject, setCurrentProject, releaseSeen } from './inject.js'
+export { buildHitInjection, buildHitSemanticRanks, hitCandidates, hitQueryDetailed, hitSearchQuery, buildInjection, buildReinjection, buildProjectSectionText, readSeen, markSearched, markAccessed, readInjected, markInjected, markProjectQueried, readProjectQueried, markWritten, readWritten, markReinjectPending, clearReinjectPending, isReinjectPending, isTrivialMessage, rewriteShortQuery, readArchiveReceipt, setArchiveReceipt, takeArchiveReceipt, MAX_REINJECT_PROJECTS, MAX_REINJECT_WRITTEN, sessionsFile, getCurrentProject, setCurrentProject, releaseSeen, shouldIndexProfile, projectDigestRows, isHitVisibleProject } from './inject.js'
 export { buildReflectMessage, consecutiveToolSteps, scanTurn } from './reflect.js'
 export { tokenize, stemEn, search, hybridSearch, keywordHitScore, findSimilar, topicDrift, recencyWeight, decayWeight, salience, salienceHalfLife } from './bm25.js'
 export { DEFAULT_SEMANTIC_MODEL, BGE_QUERY_INSTRUCTION, poolingForModel, queryTextOf, semanticTextOf, hashSemanticText, cosineSimilarity, encodeVector, decodeVector, createVectorStore, fuseRankings, type SemanticRank, type VectorStore } from './semantic.js'
 export { createSemanticIndex, type SemanticIndex } from './semantic-index.js'
 export { fillTemplate, keyedValue, resolveSlotText, setPromptLang, getPromptLang, DEFAULT_LANG, SLOTS } from './prompt-loader.js'
 export { DEFAULT_HOME_DIR, activeHomeDir, setActiveHomeDir, dshHomeDir, pluginRootDir, homeDirPresets, resolveHomeDir, switchHomeDir, type HomeDirSwitch } from './home-dir.js'
-export { setMemoryToolGate, registerMemoryTools } from './tools.js'
+export { setMemoryToolGate, registerMemoryTools, expandQueryByAliases, parseAliasList } from './tools.js'
 export { authGate, authGateLazy, connectionAuthOf } from './auth-gate.js'
 // 信任门（#64）：normalizeWorkspacePath 原定义在本文件（#28 口径），移入 trust.ts
 // 后在此 re-export 保持既有导出面不变；其余为信任注册表 API（测试直调）。
